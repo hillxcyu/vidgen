@@ -443,6 +443,162 @@
             display: flex;
             gap: 8px;
         }
+        /* Draft Mode, Storyboard Editor, Master Audit & Defect Badges */
+        .draft-toggle-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            background: rgba(56, 189, 248, 0.08);
+            border: 1px solid rgba(56, 189, 248, 0.25);
+            border-radius: 10px;
+            padding: 10px 14px;
+            margin-bottom: 14px;
+            font-size: 13px;
+        }
+        .tts-panel {
+            background: rgba(168, 85, 247, 0.08);
+            border: 1px solid rgba(168, 85, 247, 0.28);
+            border-radius: 10px;
+            padding: 12px 14px;
+            margin-bottom: 14px;
+        }
+        .sb-editor-details {
+            background: rgba(15, 23, 42, 0.65);
+            border: 1px solid #334155;
+            border-radius: 10px;
+            padding: 10px 14px;
+            margin-bottom: 14px;
+        }
+        .sb-shot-row {
+            background: #0f172a;
+            border: 1px solid #1e293b;
+            border-radius: 8px;
+            padding: 10px;
+            margin-top: 8px;
+            display: grid;
+            gap: 8px;
+        }
+        .master-audit-card {
+            margin-top: 16px;
+            background: rgba(16, 185, 129, 0.08);
+            border: 1px solid rgba(16, 185, 129, 0.28);
+            border-radius: 10px;
+            padding: 14px 16px;
+            font-size: 13px;
+        }
+        .defect-pill {
+            display: inline-block;
+            background: rgba(239, 68, 68, 0.18);
+            color: #fca5a5;
+            border: 1px solid rgba(239, 68, 68, 0.4);
+            border-radius: 999px;
+            padding: 2px 8px;
+            font-size: 11px;
+            margin: 2px 4px 2px 0;
+        }
+        /* Shot Edit Modal */
+        .modal-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(2, 6, 23, 0.78);
+            backdrop-filter: blur(4px);
+            display: none;
+            align-items: center;
+            justify-content: center;
+            z-index: 1200;
+            padding: 20px;
+        }
+        .modal-backdrop.open { display: flex; }
+        .modal-box {
+            background: #0f172a;
+            border: 1px solid #334155;
+            border-radius: 14px;
+            width: 100%;
+            max-width: 580px;
+            padding: 22px;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+        }
+        /* Direct Agent Chat Drawer */
+        .chat-drawer {
+            position: fixed;
+            top: 0;
+            right: -460px;
+            width: 440px;
+            max-width: 96vw;
+            height: 100vh;
+            background: #0b1120;
+            border-left: 1px solid #334155;
+            z-index: 1100;
+            display: flex;
+            flex-direction: column;
+            transition: right 0.28s ease;
+            box-shadow: -12px 0 36px rgba(0, 0, 0, 0.55);
+        }
+        .chat-drawer.open { right: 0; }
+        .chat-messages {
+            flex: 1;
+            overflow-y: auto;
+            padding: 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .chat-bubble {
+            padding: 10px 13px;
+            border-radius: 12px;
+            font-size: 13px;
+            line-height: 1.5;
+            white-space: pre-wrap;
+            word-break: break-word;
+            max-width: 92%;
+        }
+        .chat-bubble.user {
+            align-self: flex-end;
+            background: #2563eb;
+            color: #fff;
+        }
+        .chat-bubble.agent {
+            align-self: flex-start;
+            background: #1e293b;
+            border: 1px solid #334155;
+            color: #e2e8f0;
+        }
+        .chat-tool-badge {
+            display: inline-block;
+            font-size: 10px;
+            background: rgba(56, 189, 248, 0.15);
+            color: #7dd3fc;
+            border: 1px solid rgba(56, 189, 248, 0.3);
+            border-radius: 6px;
+            padding: 2px 6px;
+            margin: 0 4px 4px 0;
+        }
+        .chat-chips {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            padding: 8px 14px;
+            border-top: 1px solid #1e293b;
+        }
+        .chat-chip {
+            background: #1e293b;
+            color: #cbd5e1;
+            border: 1px solid #334155;
+            border-radius: 999px;
+            padding: 4px 10px;
+            font-size: 11px;
+            cursor: pointer;
+        }
+        .chat-chip:hover { border-color: #38bdf8; color: #fff; }
+        .chat-input-bar {
+            display: flex;
+            gap: 8px;
+            padding: 12px 14px;
+            border-top: 1px solid #1e293b;
+            background: #0f172a;
+            align-items: center;
+        }
     </style>
 </head>
 <body>
@@ -452,7 +608,10 @@
                 <h1 style="margin: 0;">🎬 vidgen</h1>
                 <p class="subtitle" style="margin-top: 4px;">Google ADK Multi-Agent Execution & Real-Time Audit Trajectory Visualizer</p>
             </div>
-            <div>
+            <div style="display: flex; gap: 10px; align-items: center;">
+                <button type="button" class="btn-secondary" onclick="window.toggleAgentChatDrawer()" style="display: inline-flex; align-items: center; gap: 8px; font-size: 14px; padding: 10px 18px; border-color: #38bdf8; color: #7dd3fc;">
+                    🤖 Agent Chat
+                </button>
                 <button type="button" class="btn-secondary" onclick="window.toggleShowcaseDrawer()" style="display: inline-flex; align-items: center; gap: 8px; font-size: 14px; padding: 10px 18px;">
                     📌 Showcase Runs (<span id="showcaseCountBadge">0</span>)
                 </button>
@@ -508,6 +667,13 @@
                             <div style="font-size: 11px; color: var(--muted-text);">Auto per-shot R2V re-anchoring + Video Extend / I2V continuity</div>
                         </div>
                     </label>
+                    <label class="mode-option" id="mode-tpvg">
+                        <input type="radio" name="mode" value="tpvg_tts" onchange="window.selectMode('tpvg_tts')">
+                        <div>
+                            <strong>🎙️ Mode E: TPVG + Gemini 3.8 TTS</strong>
+                            <div style="font-size: 11px; color: var(--muted-text);">Synthesizes studio TTS voice track & lip-syncs via Omni TPVG audio-ref</div>
+                        </div>
+                    </label>
                 </div>
 
                 <!-- Dedicated Prominent Reference Asset Uploader Panel -->
@@ -541,11 +707,11 @@
                         </select>
                     </div>
                     <div style="flex: 1;">
-                        <label style="font-size: 11px; color: var(--muted-text); display: block; margin-bottom: 4px;">Resolution</label>
+                        <label style="font-size: 11px; color: var(--muted-text); display: block; margin-bottom: 4px;">Target Resolution</label>
                         <select id="resSelect" style="width: 100%;">
                             <option value="720p" selected>720p (HD)</option>
                             <option value="1080p">1080p (FHD)</option>
-                            <option value="368p">368p (Draft)</option>
+                            <option value="360p">360p (Draft Only)</option>
                         </select>
                     </div>
                     <div style="flex: 1;">
@@ -567,11 +733,59 @@
                     </div>
                 </div>
 
-                <!-- Voice / Dialogue Transcript Section -->
-                <div style="margin-bottom: 14px;">
-                    <label style="font-size: 11px; color: var(--muted-text); display: block; margin-bottom: 4px;">🎙️ Voice & Spoken Dialogue Transcript (Optional)</label>
-                    <textarea id="transcriptInput" rows="2" placeholder="Enter spoken transcript lines (e.g., 'Welcome to Hakuba! Follow me down the snowy slope.')..." style="width: 100%; border-radius: 8px; background: #0f172a; color: #fff; border: 1px solid #334155; padding: 10px; font-family: inherit; font-size: 13px; resize: vertical;"></textarea>
+                <!-- Draft Mode Toggle Bar -->
+                <div class="draft-toggle-bar">
+                    <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; margin: 0;">
+                        <input type="checkbox" id="draftModeCheckbox" style="width: 16px; height: 16px; accent-color: #38bdf8;">
+                        <span>
+                            <strong>⚡ Draft Mode (360p → AVU Loop → Standalone Upscale)</strong>
+                            <span style="display: block; font-size: 11px; color: var(--muted-text);">Iterate retries cheaply at 360p, then upscale winning shots via <code>task="upscale"</code> to Target Resolution</span>
+                        </span>
+                    </label>
                 </div>
+
+                <!-- Voice / Dialogue Transcript & TPVG TTS Panel -->
+                <div class="tts-panel">
+                    <label style="font-size: 11px; color: #d8b4fe; font-weight: 600; display: block; margin-bottom: 6px;">🎙️ Voice, Spoken Dialogue & Gemini 3.8 TTS / TPVG Settings</label>
+                    <textarea id="transcriptInput" rows="2" placeholder="Enter spoken transcript lines (e.g., 'Welcome to Hakuba! Follow me down the snowy slope.')..." style="width: 100%; border-radius: 8px; background: #0f172a; color: #fff; border: 1px solid #334155; padding: 10px; font-family: inherit; font-size: 13px; resize: vertical; margin-bottom: 10px;"></textarea>
+                    <div class="form-row" style="margin-bottom: 8px;">
+                        <div style="flex: 1;">
+                            <label style="font-size: 11px; color: var(--muted-text); display: block; margin-bottom: 4px;">TTS Voice (Mode E)</label>
+                            <select id="ttsVoiceSelect" style="width: 100%;">
+                                <option value="Kore" selected>Kore (Warm, Poised)</option>
+                                <option value="Puck">Puck (Upbeat, Energetic)</option>
+                                <option value="Charon">Charon (Deep, Editorial)</option>
+                                <option value="Aoede">Aoede (Bright, Expressive)</option>
+                                <option value="Fenrir">Fenrir (Bold, Dynamic)</option>
+                                <option value="Leda">Leda (Calm, Luxury)</option>
+                            </select>
+                        </div>
+                        <div style="flex: 2;">
+                            <label style="font-size: 11px; color: var(--muted-text); display: block; margin-bottom: 4px;">TTS Acting / Delivery Style</label>
+                            <input type="text" id="ttsStyleInput" placeholder="e.g. Warm, poised luxury narrator" style="width: 100%;">
+                        </div>
+                    </div>
+                    <div style="display: flex; gap: 10px; align-items: center; font-size: 12px;">
+                        <label for="refAudioFileInput" class="btn-file-select" style="padding: 6px 10px; font-size: 11px;">🔊 Upload Custom WAV Voice Ref</label>
+                        <span id="refAudioStatus" style="color: var(--muted-text);">No custom WAV uploaded (auto-synthesized in Mode E)</span>
+                        <input type="file" id="refAudioFileInput" accept="audio/wav,.wav" onchange="window.handleRefAudioFiles(event)" style="position: absolute; width: 0; height: 0; opacity: 0; pointer-events: none;">
+                    </div>
+                </div>
+
+                <!-- Optional Pre-Render Storyboard & Mode Override Editor -->
+                <details class="sb-editor-details" id="storyboardEditorDetails">
+                    <summary style="cursor: pointer; font-size: 12px; font-weight: 600; color: #93c5fd;">
+                        🎬 Pre-Render Storyboard & Per-Shot Mode Overrides (Optional)
+                    </summary>
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 8px; gap: 8px;">
+                        <span style="font-size: 11px; color: var(--muted-text);">Leave empty for automatic Screenwriter → Storyboarder expansion, or populate to control each shot.</span>
+                        <div style="display: flex; gap: 6px;">
+                            <button type="button" class="btn-secondary" onclick="window.populateStoryboardEditor()" style="font-size: 11px; padding: 5px 10px;">+ Generate Rows</button>
+                            <button type="button" class="btn-secondary" onclick="window.clearStoryboardEditor()" style="font-size: 11px; padding: 5px 10px;">Clear</button>
+                        </div>
+                    </div>
+                    <div id="storyboardRowsContainer"></div>
+                </details>
 
                 <!-- Prompt & Shots Row -->
                 <div class="form-row">
@@ -619,6 +833,8 @@
                 <span id="pinStatusMsg" style="font-size: 13px; color: #34d399; margin-left: 12px;"></span>
             </div>
 
+            <div class="master-audit-card" id="masterAuditCard" style="display: none;"></div>
+
             <h3 style="margin-top: 28px;">🎞️ Individual Shot Breakdown, Orchestrator Criteria & Terminal Frames</h3>
             <div class="shots-grid" id="shotsGrid"></div>
         </div>
@@ -638,21 +854,177 @@
         </div>
     </div>
 
+    <!-- Individual Shot Edit / Regenerate Modal -->
+    <div class="modal-backdrop" id="shotEditModal">
+        <div class="modal-box">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
+                <h3 id="editModalTitle" style="margin: 0;">✏️ Edit / Regenerate Shot #1</h3>
+                <button type="button" class="close-drawer-btn" onclick="window.closeShotEditModal()">✕</button>
+            </div>
+            <input type="hidden" id="editShotIndexInput" value="1">
+            <div style="margin-bottom: 12px;">
+                <label style="font-size: 12px; color: #38bdf8; font-weight: 600; display: block; margin-bottom: 4px;">🎯 Edit Goal (Drives Generate → Eval → Retry Loop)</label>
+                <textarea id="editShotGoal" rows="3" placeholder="e.g., Make the morning sunlight warmer, slow the dolly-in, and ensure no fingers clip the serum bottle..." style="width: 100%; border-radius: 8px; background: #020617; color: #fff; border: 1px solid #38bdf8; padding: 10px; font-family: inherit; font-size: 13px;"></textarea>
+            </div>
+            <div style="margin-bottom: 12px;">
+                <label style="font-size: 12px; color: var(--muted-text); display: block; margin-bottom: 4px;">Shot Prompt (Optional Override)</label>
+                <textarea id="editShotPrompt" rows="2" style="width: 100%; border-radius: 8px; background: #020617; color: #fff; border: 1px solid #334155; padding: 8px; font-family: inherit; font-size: 12px;"></textarea>
+            </div>
+            <div style="margin-bottom: 12px;">
+                <label style="font-size: 12px; color: var(--muted-text); display: block; margin-bottom: 4px;">Spoken Dialogue (Optional Override)</label>
+                <input type="text" id="editShotDialogue" placeholder="Keep or edit this shot's spoken line..." style="width: 100%;">
+            </div>
+            <div class="form-row" style="margin-bottom: 12px;">
+                <div style="flex: 1;">
+                    <label style="font-size: 11px; color: var(--muted-text); display: block; margin-bottom: 4px;">Retry Budget</label>
+                    <select id="editShotBudget" style="width: 100%;">
+                        <option value="1">1 Attempt</option>
+                        <option value="2">2 Attempts</option>
+                        <option value="3" selected>3 Attempts</option>
+                        <option value="4">4 Attempts</option>
+                        <option value="5">5 Attempts</option>
+                    </select>
+                </div>
+                <div style="flex: 1;">
+                    <label style="font-size: 11px; color: var(--muted-text); display: block; margin-bottom: 4px;">Mode Override</label>
+                    <select id="editShotMode" style="width: 100%;">
+                        <option value="">Keep Current Mode</option>
+                        <option value="reference">reference (R2V)</option>
+                        <option value="i2v_chaining">i2v_chaining</option>
+                        <option value="video_extend">video_extend</option>
+                    </select>
+                </div>
+            </div>
+            <div style="margin-bottom: 16px; font-size: 12px;">
+                <label style="display: inline-flex; align-items: center; gap: 8px; cursor: pointer;">
+                    <input type="checkbox" id="editShotDraftMode" style="width: 15px; height: 15px; accent-color: #38bdf8;">
+                    <span>⚡ Iterate in Draft Mode (360p → Upscale winner to Target Resolution)</span>
+                </label>
+            </div>
+            <div style="display: flex; gap: 10px; justify-content: flex-end;">
+                <button type="button" class="btn-secondary" onclick="window.closeShotEditModal()">Cancel</button>
+                <button type="button" onclick="window.submitShotRegenerate()" style="background: linear-gradient(135deg, #2563eb, #0284c7);">🚀 Run Goal-Driven Edit Loop</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Direct ADK Agent Chat Drawer -->
+    <div class="chat-drawer" id="agentChatDrawer">
+        <div class="drawer-header" style="padding: 16px 18px; border-bottom: 1px solid #1e293b; margin: 0;">
+            <h3 style="margin: 0; font-size: 15px;">🤖 Direct ADK Agent Chat</h3>
+            <div style="display: flex; gap: 8px; align-items: center;">
+                <button type="button" class="btn-secondary" onclick="window.resetAgentChat()" style="font-size: 11px; padding: 4px 8px;">New Chat</button>
+                <button type="button" class="close-drawer-btn" onclick="window.toggleAgentChatDrawer(false)">✕</button>
+            </div>
+        </div>
+        <div class="chat-messages" id="chatMessages">
+            <div class="chat-bubble agent">Hi! I'm the <strong>vidgen_orchestrator</strong> ADK agent. Ask me to brainstorm a storyboard, critique your current shots, tune prompts, or generate clips directly.</div>
+        </div>
+        <div class="chat-chips">
+            <button type="button" class="chat-chip" onclick="window.sendQuickChat('Brainstorm a 3-shot commercial storyboard for my current prompt')">✨ 3-shot storyboard</button>
+            <button type="button" class="chat-chip" onclick="window.sendQuickChat('Critique the active run shots and suggest targeted edit goals')">🔍 Critique active run</button>
+            <button type="button" class="chat-chip" onclick="window.sendQuickChat('Write concise spoken dialogue paced under 2.2 words/sec for 3 shots')">🎙️ Pace dialogue</button>
+        </div>
+        <div class="chat-input-bar">
+            <label for="chatImageInput" class="btn-secondary" title="Attach reference image" style="padding: 8px 10px; cursor: pointer; font-size: 13px;">📎</label>
+            <input type="file" id="chatImageInput" accept="image/*" onchange="window.handleChatImageFile(event)" style="display: none;">
+            <input type="text" id="chatInput" placeholder="Message ADK agents..." onkeydown="if(event.key==='Enter') window.sendAgentChat()" style="flex: 1; padding: 9px 12px; border-radius: 8px; background: #020617; color: #fff; border: 1px solid #334155; font-size: 13px;">
+            <button type="button" id="chatSendBtn" onclick="window.sendAgentChat()" style="padding: 9px 14px; font-size: 13px;">Send</button>
+        </div>
+        <div id="chatAttachStatus" style="font-size: 11px; color: #38bdf8; padding: 0 14px 8px 14px; display: none;"></div>
+    </div>
+
     <script>
         window.selectedMode = "i2v_chaining";
         window.refImagesB64 = [];
         window.refAudioB64 = [];
+        window.agentChatSessionId = null;
+        window.agentChatImageB64 = null;
 
         window.selectMode = function(mode) {
             window.selectedMode = mode;
             var refPanel = document.getElementById("refUploadPanel");
             if (refPanel) {
-                if (mode === "reference" || mode === "hybrid") {
+                if (mode === "reference" || mode === "hybrid" || mode === "tpvg_tts") {
                     refPanel.classList.add("active-panel");
                 } else {
                     refPanel.classList.remove("active-panel");
                 }
             }
+        };
+
+        window.handleRefAudioFiles = function(event) {
+            var files = event && event.target ? event.target.files : null;
+            if (!files || !files.length) return;
+            var file = files[0];
+            var reader = new FileReader();
+            reader.onload = function(e) {
+                var res = e.target.result || "";
+                var b64 = res.indexOf(",") >= 0 ? res.split(",")[1] : res;
+                window.refAudioB64 = b64 ? [b64] : [];
+                var st = document.getElementById("refAudioStatus");
+                if (st) st.innerText = "✅ Loaded WAV: " + file.name + " (" + Math.round(file.size / 1024) + " KB)";
+            };
+            reader.readAsDataURL(file);
+        };
+
+        window.populateStoryboardEditor = function() {
+            var container = document.getElementById("storyboardRowsContainer");
+            var shotsSel = document.getElementById("shotsSelect");
+            var n = shotsSel ? parseInt(shotsSel.value, 10) : 3;
+            if (!container) return;
+            container.innerHTML = "";
+            for (var i = 1; i <= n; i++) {
+                var row = document.createElement("div");
+                row.className = "sb-shot-row";
+                row.innerHTML =
+                    '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+                    '<strong style="font-size:12px;color:#38bdf8;">Shot #' + i + '</strong>' +
+                    '<select class="sb-mode-override" style="font-size:11px;padding:4px 8px;">' +
+                    '<option value="">Mode: Auto</option>' +
+                    '<option value="reference">reference (R2V)</option>' +
+                    '<option value="i2v_chaining">i2v_chaining</option>' +
+                    '<option value="video_extend">video_extend</option>' +
+                    '</select></div>' +
+                    '<input type="text" class="sb-desc" placeholder="Shot #' + i + ' visual action & setting..." style="font-size:12px;padding:7px 10px;">' +
+                    '<div style="display:flex;gap:8px;">' +
+                    '<input type="text" class="sb-angle" placeholder="Camera angle (e.g. eye-level dolly-in)" style="flex:1;font-size:11px;padding:6px 8px;">' +
+                    '<input type="text" class="sb-dialogue" placeholder="Spoken dialogue (optional)" style="flex:1;font-size:11px;padding:6px 8px;">' +
+                    '</div>' +
+                    '<input type="text" class="sb-criteria" placeholder="Evaluation criteria (optional)" style="font-size:11px;padding:6px 8px;">';
+                container.appendChild(row);
+            }
+        };
+
+        window.clearStoryboardEditor = function() {
+            var container = document.getElementById("storyboardRowsContainer");
+            if (container) container.innerHTML = "";
+        };
+
+        window.collectStoryboardFromEditor = function() {
+            var container = document.getElementById("storyboardRowsContainer");
+            if (!container) return null;
+            var rows = container.querySelectorAll(".sb-shot-row");
+            if (!rows || !rows.length) return null;
+            var out = [];
+            rows.forEach(function(row, idx) {
+                var desc = (row.querySelector(".sb-desc") || {}).value || "";
+                var angle = (row.querySelector(".sb-angle") || {}).value || "medium";
+                var dialogue = (row.querySelector(".sb-dialogue") || {}).value || "";
+                var criteria = (row.querySelector(".sb-criteria") || {}).value || "";
+                var modeOv = (row.querySelector(".sb-mode-override") || {}).value || "";
+                if (desc.trim()) {
+                    out.push({
+                        scene_number: idx + 1,
+                        description: desc.trim(),
+                        camera_angle: angle.trim() || "medium",
+                        spoken_dialogue: dialogue.trim() || null,
+                        evaluation_criteria: criteria.trim() || "Check character identity lock, smooth motion, and object persistence.",
+                        mode_override: modeOv || null
+                    });
+                }
+            });
+            return out.length ? out : null;
         };
 
         window.handleRefFiles = async function(event) {
@@ -901,33 +1273,35 @@
                     if (shotFrame && !shotFrame.startsWith("/") && !shotFrame.startsWith("http")) {
                         shotFrame = "/" + shotFrame;
                     }
-
-                    var card = document.createElement("div");
-                    card.className = "shot-card";
-                    card.innerHTML = '<h4><span>Shot #' + shot.shot_index + '</span><a href="' + shotVideo + '" download class="btn-secondary" style="font-size: 11px; text-decoration: none; padding: 4px 8px;">💾 Download MP4</a></h4>' +
-                        '<p><strong>Prompt:</strong> ' + escapeHtml(stripControlString(shot.prompt)) + '</p>' +
-                        '<p style="color: #f472b6; font-size: 12px;"><strong>Orchestrator Criteria:</strong> ' + (shot.evaluation_criteria || 'Visual coherence & character lock') + '</p>' +
-                        '<video controls preload="metadata" src="' + shotVideo + '?t=' + new Date().getTime() + '"></video>' +
-                        '<p style="margin-top: 10px; color: #38bdf8;"><strong>OpenCV Last Frame (I2V Chaining):</strong></p>' +
-                        '<img class="frame-img" src="' + shotFrame + '?t=' + new Date().getTime() + '" alt="Shot ' + shot.shot_index + ' Last Frame">';
-                    grid.appendChild(card);
+                    var sep = shotVideo.indexOf("?") >= 0 ? "&" : "?";
+                    var fsep = shotFrame.indexOf("?") >= 0 ? "&" : "?";
+                    grid.appendChild(window.buildShotCardElement(shot, shotVideo + sep + "t=" + new Date().getTime(), shotFrame + fsep + "t=" + new Date().getTime()));
                 });
             }
 
-            // Store current active run for GCS showcase pinning
+            window.renderMasterAuditCard(details.master_quality_report);
+
+            // Store current active run for GCS showcase pinning & per-shot editing
             var promptInput = document.getElementById("promptInput");
             var prompt = promptInput ? promptInput.value.trim() : "";
+            var aspectSel = document.getElementById("aspectSelect");
+            var resSel = document.getElementById("resSelect");
+            var durSel = document.getElementById("durationSelect");
+            var trInput = document.getElementById("transcriptInput");
+            var draftCb = document.getElementById("draftModeCheckbox");
             window.currentActiveRunData = {
-                run_id: "run_" + (sessionId || new Date().getTime()),
+                run_id: details.run_id || ("run_" + (sessionId || new Date().getTime())),
                 original_intent: prompt,
                 num_shots: details.shots ? details.shots.length : 3,
                 mode: window.selectedMode || "i2v_chaining",
-                aspect_ratio: "16:9",
-                resolution: "720p",
-                duration: 10,
-                voice_transcript: "",
+                aspect_ratio: aspectSel ? aspectSel.value : "16:9",
+                resolution: details.resolution || (resSel ? resSel.value : "720p"),
+                draft_mode: details.draft_mode !== undefined ? details.draft_mode : Boolean(draftCb && draftCb.checked),
+                duration: durSel ? parseInt(durSel.value, 10) : 10,
+                voice_transcript: trInput ? trInput.value.trim() : "",
                 stitched_video_path: rawStitched,
                 shots: details.shots,
+                master_quality_report: details.master_quality_report || null,
                 trajectory_logs: window.currentRunLogs || []
             };
 
@@ -984,6 +1358,9 @@
 
                             if ((data.action === "PIPELINE_COMPLETE" || data.action === "COMPLETE_PIPELINE") && data.details) {
                                 renderCompletedPipelineResult(data.details, sessionId);
+                            }
+                            if (data.action === "PIPELINE_INTERRUPTED" || data.action === "PIPELINE_FAILED" || data.action === "PIPELINE_STOPPED") {
+                                localStorage.removeItem("vidgen_active_session_id");
                             }
                         }
                     }
@@ -1046,6 +1423,13 @@
             var maxAttemptsVal = maxAttemptsSelect ? parseInt(maxAttemptsSelect.value, 10) : 2;
             var transcriptInput = document.getElementById("transcriptInput");
             var transcriptVal = transcriptInput ? transcriptInput.value.trim() : "";
+            var draftModeCb = document.getElementById("draftModeCheckbox");
+            var draftModeVal = Boolean(draftModeCb && draftModeCb.checked);
+            var ttsVoiceSel = document.getElementById("ttsVoiceSelect");
+            var ttsVoiceVal = ttsVoiceSel ? ttsVoiceSel.value : "Kore";
+            var ttsStyleIn = document.getElementById("ttsStyleInput");
+            var ttsStyleVal = ttsStyleIn ? ttsStyleIn.value.trim() : "";
+            var customStoryboard = window.collectStoryboardFromEditor();
 
             if (!prompt) return;
 
@@ -1083,9 +1467,15 @@
                         mode: window.selectedMode,
                         aspect_ratio: aspect,
                         resolution: resVal,
+                        draft_mode: draftModeVal,
+                        draft_resolution: "360p",
                         duration: durationVal,
                         max_attempts: maxAttemptsVal,
                         voice_transcript: transcriptVal,
+                        tts_model: "gemini-3.8-flash-tts",
+                        tts_voice: ttsVoiceVal,
+                        tts_style: ttsStyleVal,
+                        storyboard: customStoryboard,
                         reference_assets_b64: window.refImagesB64,
                         reference_audio_b64: window.refAudioB64
                     })
@@ -1247,20 +1637,13 @@
                 if (grid && run.shots) {
                     grid.innerHTML = "";
                     run.shots.forEach(function(shot) {
-                        var card = document.createElement("div");
-                        card.className = "shot-card";
                         var clipUrl = formatMediaUrl(shot.gcs_video_url, shot.video_url, "shot_" + shot.shot_index + ".mp4");
                         var frameUrl = formatMediaUrl(shot.gcs_frame_url, shot.frame_url, "shot_" + shot.shot_index + "_last_frame.png");
-
-                        card.innerHTML = '<h4><span>Shot #' + shot.shot_index + '</span><a href="' + clipUrl + '" download class="btn-secondary" style="font-size: 11px; text-decoration: none; padding: 4px 8px;">💾 Download MP4</a></h4>' +
-                            '<p><strong>Prompt:</strong> ' + escapeHtml(stripControlString(shot.prompt)) + '</p>' +
-                            '<p style="color: #f472b6; font-size: 12px;"><strong>Orchestrator Criteria:</strong> ' + (shot.evaluation_criteria || 'Visual coherence & character lock') + '</p>' +
-                            '<video controls preload="metadata" src="' + clipUrl + '"></video>' +
-                            '<p style="margin-top: 10px; color: #38bdf8;"><strong>OpenCV Last Frame:</strong></p>' +
-                            '<img class="frame-img" src="' + frameUrl + '" alt="Shot ' + shot.shot_index + ' Last Frame">';
-                        grid.appendChild(card);
+                        grid.appendChild(window.buildShotCardElement(shot, clipUrl, frameUrl));
                     });
                 }
+                window.renderMasterAuditCard(run.master_quality_report);
+                window.currentActiveRunData = run;
                 var resultCard = document.getElementById("resultCard");
                 if (resultCard) resultCard.style.display = "block";
 
@@ -1276,6 +1659,255 @@
                 window.toggleShowcaseDrawer(false);
             } catch (err) {
                 console.error("Replay showcase run error:", err);
+            }
+        };
+
+        window.renderMasterAuditCard = function(report) {
+            var card = document.getElementById("masterAuditCard");
+            if (!card) return;
+            if (!report || typeof report !== "object") {
+                card.style.display = "none";
+                card.innerHTML = "";
+                return;
+            }
+            var sc = typeof report.score === "number" ? report.score.toFixed(2) : "N/A";
+            var verdict = report.verdict || "AUDITED";
+            var timbre = report.voice_timbre_consistent !== false ? "✅ Timbre OK" : "⚠️ Timbre Drift";
+            var loud = report.loudness_continuity_ok !== false ? "✅ Loudness OK" : "⚠️ Loudness Jump";
+            var xfade = report.visual_xfade_smooth !== false ? "✅ Visual Seams OK" : "⚠️ Seam Artifact";
+            card.innerHTML =
+                '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">' +
+                '<strong style="color:#34d399;">🧪 Master Seam & Continuity Audit</strong>' +
+                '<span class="badge badge-success">Score: ' + escapeHtml(sc) + ' · ' + escapeHtml(verdict) + '</span></div>' +
+                '<div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12px;margin-bottom:6px;">' +
+                '<span>' + timbre + '</span><span>' + loud + '</span><span>' + xfade + '</span></div>' +
+                '<div style="color:#cbd5e1;font-size:12px;">' + escapeHtml(report.feedback || "") + '</div>';
+            card.style.display = "block";
+        };
+
+        window.buildShotCardElement = function(shot, clipUrl, frameUrl) {
+            var card = document.createElement("div");
+            card.className = "shot-card";
+            var scoreBadge = (typeof shot.quality_score === "number")
+                ? '<span class="badge ' + (shot.quality_score >= 0.8 ? 'badge-success' : 'badge-info') + '" style="margin-left:6px;">Score ' + shot.quality_score.toFixed(2) + '</span>'
+                : '';
+            var werBadge = (typeof shot.transcript_wer === "number")
+                ? '<span class="badge badge-info" style="margin-left:4px;">WER ' + (shot.transcript_wer * 100).toFixed(0) + '%</span>'
+                : '';
+            var defectsHtml = "";
+            if (Array.isArray(shot.detected_genmedia_issues) && shot.detected_genmedia_issues.length > 0) {
+                defectsHtml = '<div style="margin:4px 0 6px 0;">' + shot.detected_genmedia_issues.map(function(d) {
+                    return '<span class="defect-pill">⚠ ' + escapeHtml(String(d)) + '</span>';
+                }).join("") + '</div>';
+            }
+            var goalHtml = shot.edit_goal
+                ? '<p style="color:#38bdf8;font-size:12px;"><strong>🎯 Last Edit Goal:</strong> ' + escapeHtml(shot.edit_goal) + '</p>'
+                : '';
+            var dialogueHtml = shot.spoken_dialogue
+                ? '<p style="color:#d8b4fe;font-size:12px;"><strong>🎙️ Dialogue:</strong> "' + escapeHtml(shot.spoken_dialogue) + '"</p>'
+                : '';
+
+            card.innerHTML =
+                '<h4 style="flex-wrap:wrap;gap:6px;"><span>Shot #' + shot.shot_index + scoreBadge + werBadge + '</span>' +
+                '<span style="display:inline-flex;gap:6px;">' +
+                '<button type="button" class="btn-secondary" onclick="window.openShotEditModal(' + shot.shot_index + ')" style="font-size:11px;padding:4px 9px;border-color:#38bdf8;color:#7dd3fc;">✏️ Edit / Regenerate</button>' +
+                '<a href="' + clipUrl + '" download class="btn-secondary" style="font-size:11px;text-decoration:none;padding:4px 8px;">💾 MP4</a>' +
+                '</span></h4>' +
+                defectsHtml +
+                goalHtml +
+                '<p><strong>Prompt:</strong> ' + escapeHtml(stripControlString(shot.prompt)) + '</p>' +
+                dialogueHtml +
+                '<p style="color: #f472b6; font-size: 12px;"><strong>Orchestrator Criteria:</strong> ' + escapeHtml(shot.evaluation_criteria || 'Visual coherence & character lock') + '</p>' +
+                '<video controls preload="metadata" src="' + clipUrl + '"></video>' +
+                '<p style="margin-top: 10px; color: #38bdf8;"><strong>OpenCV Last Frame:</strong></p>' +
+                '<img class="frame-img" src="' + frameUrl + '" alt="Shot ' + shot.shot_index + ' Last Frame">';
+            return card;
+        };
+
+        window.openShotEditModal = function(shotIndex) {
+            var modal = document.getElementById("shotEditModal");
+            var title = document.getElementById("editModalTitle");
+            var idxIn = document.getElementById("editShotIndexInput");
+            var goalIn = document.getElementById("editShotGoal");
+            var promptIn = document.getElementById("editShotPrompt");
+            var dialIn = document.getElementById("editShotDialogue");
+            var modeIn = document.getElementById("editShotMode");
+            var draftIn = document.getElementById("editShotDraftMode");
+            if (idxIn) idxIn.value = String(shotIndex);
+            if (title) title.innerText = "✏️ Edit / Regenerate Shot #" + shotIndex;
+            var shots = (window.currentActiveRunData && window.currentActiveRunData.shots) ? window.currentActiveRunData.shots : [];
+            var found = shots.find(function(s) { return Number(s.shot_index) === Number(shotIndex); });
+            if (goalIn) goalIn.value = (found && found.edit_goal) ? found.edit_goal : "";
+            if (promptIn) promptIn.value = found ? stripControlString(found.prompt || "") : "";
+            if (dialIn) dialIn.value = (found && found.spoken_dialogue) ? found.spoken_dialogue : "";
+            if (modeIn) modeIn.value = (found && found.mode_override) ? found.mode_override : "";
+            var mainDraft = document.getElementById("draftModeCheckbox");
+            if (draftIn) draftIn.checked = Boolean(mainDraft && mainDraft.checked);
+            if (modal) modal.classList.add("open");
+        };
+
+        window.closeShotEditModal = function() {
+            var modal = document.getElementById("shotEditModal");
+            if (modal) modal.classList.remove("open");
+        };
+
+        window.submitShotRegenerate = async function() {
+            var shotIndex = parseInt((document.getElementById("editShotIndexInput") || {}).value || "1", 10);
+            var goal = ((document.getElementById("editShotGoal") || {}).value || "").trim();
+            var promptOv = ((document.getElementById("editShotPrompt") || {}).value || "").trim();
+            var dialOv = ((document.getElementById("editShotDialogue") || {}).value || "").trim();
+            var budget = parseInt((document.getElementById("editShotBudget") || {}).value || "3", 10);
+            var modeOv = (document.getElementById("editShotMode") || {}).value || "";
+            var draftVal = Boolean((document.getElementById("editShotDraftMode") || {}).checked);
+
+            window.closeShotEditModal();
+            var runData = window.currentActiveRunData || {};
+            var resSel = document.getElementById("resSelect");
+            var aspectSel = document.getElementById("aspectSelect");
+            var durSel = document.getElementById("durationSelect");
+            var ttsVoiceSel = document.getElementById("ttsVoiceSelect");
+            var ttsStyleIn = document.getElementById("ttsStyleInput");
+
+            var trajectoryFeed = document.getElementById("trajectoryFeed");
+            if (trajectoryFeed) {
+                appendLog("OrchestratorAgent", "REGENERATE_SHOT_REQUEST", { shot_index: shotIndex, goal: goal, max_attempts: budget, draft_mode: draftVal });
+            }
+
+            try {
+                var resp = await fetch("/api/pipeline/shot/regenerate", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        run_id: runData.run_id || null,
+                        shot_index: shotIndex,
+                        goal: goal,
+                        prompt: promptOv || null,
+                        spoken_dialogue: dialOv || null,
+                        mode_override: modeOv || null,
+                        max_attempts: budget,
+                        draft_mode: draftVal,
+                        draft_resolution: "360p",
+                        resolution: runData.resolution || (resSel ? resSel.value : "720p"),
+                        aspect_ratio: runData.aspect_ratio || (aspectSel ? aspectSel.value : "16:9"),
+                        duration: runData.duration || (durSel ? parseInt(durSel.value, 10) : 10),
+                        mode: runData.mode || window.selectedMode || "i2v_chaining",
+                        tts_voice: ttsVoiceSel ? ttsVoiceSel.value : "Kore",
+                        tts_style: ttsStyleIn ? ttsStyleIn.value.trim() : "",
+                        reference_assets_b64: window.refImagesB64 || [],
+                        reference_audio_b64: window.refAudioB64 || [],
+                        shots: runData.shots || [],
+                        original_intent: runData.original_intent || ((document.getElementById("promptInput") || {}).value || "")
+                    })
+                });
+                var data = await resp.json();
+                if (!resp.ok) throw new Error(data.detail || "Shot regenerate failed");
+                localStorage.setItem("vidgen_active_session_id", data.session_id);
+                await window.connectToSessionStream(data.session_id);
+            } catch (err) {
+                alert("Shot edit error: " + err);
+            }
+        };
+
+        window.toggleAgentChatDrawer = function(forceOpen) {
+            var drawer = document.getElementById("agentChatDrawer");
+            if (!drawer) return;
+            if (forceOpen === true) drawer.classList.add("open");
+            else if (forceOpen === false) drawer.classList.remove("open");
+            else drawer.classList.toggle("open");
+        };
+
+        window.resetAgentChat = function() {
+            window.agentChatSessionId = null;
+            window.agentChatImageB64 = null;
+            var box = document.getElementById("chatMessages");
+            if (box) box.innerHTML = '<div class="chat-bubble agent">Started a fresh ADK agent session. How can I help direct your next video?</div>';
+            var st = document.getElementById("chatAttachStatus");
+            if (st) { st.style.display = "none"; st.innerText = ""; }
+        };
+
+        window.handleChatImageFile = function(event) {
+            var files = event && event.target ? event.target.files : null;
+            if (!files || !files.length) return;
+            var file = files[0];
+            var reader = new FileReader();
+            reader.onload = function(e) {
+                var res = e.target.result || "";
+                window.agentChatImageB64 = res.indexOf(",") >= 0 ? res.split(",")[1] : res;
+                var st = document.getElementById("chatAttachStatus");
+                if (st) { st.innerText = "📎 Attached: " + file.name; st.style.display = "block"; }
+            };
+            reader.readAsDataURL(file);
+        };
+
+        window.sendQuickChat = function(text) {
+            var input = document.getElementById("chatInput");
+            if (input) input.value = text;
+            window.sendAgentChat();
+        };
+
+        window.sendAgentChat = async function() {
+            var input = document.getElementById("chatInput");
+            var sendBtn = document.getElementById("chatSendBtn");
+            var box = document.getElementById("chatMessages");
+            var msg = input ? input.value.trim() : "";
+            if (!msg) return;
+            if (input) input.value = "";
+            if (sendBtn) sendBtn.disabled = true;
+
+            var userDiv = document.createElement("div");
+            userDiv.className = "chat-bubble user";
+            userDiv.innerText = msg + (window.agentChatImageB64 ? " [📎 Image Attached]" : "");
+            if (box) { box.appendChild(userDiv); box.scrollTop = box.scrollHeight; }
+
+            var thinkingDiv = document.createElement("div");
+            thinkingDiv.className = "chat-bubble agent";
+            thinkingDiv.innerText = "⏳ ADK agents thinking...";
+            if (box) { box.appendChild(thinkingDiv); box.scrollTop = box.scrollHeight; }
+
+            var ctx = null;
+            if (window.currentActiveRunData) {
+                ctx = {
+                    run_id: window.currentActiveRunData.run_id,
+                    original_intent: window.currentActiveRunData.original_intent,
+                    mode: window.currentActiveRunData.mode,
+                    shots: (window.currentActiveRunData.shots || []).map(function(s) {
+                        return { shot_index: s.shot_index, prompt: stripControlString(s.prompt || ""), quality_score: s.quality_score, spoken_dialogue: s.spoken_dialogue };
+                    })
+                };
+            } else {
+                var pIn = document.getElementById("promptInput");
+                if (pIn && pIn.value.trim()) ctx = { current_prompt: pIn.value.trim(), mode: window.selectedMode };
+            }
+
+            try {
+                var resp = await fetch("/api/agent/chat", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        message: msg,
+                        session_id: window.agentChatSessionId,
+                        image_b64: window.agentChatImageB64,
+                        run_context: ctx
+                    })
+                });
+                var data = await resp.json();
+                window.agentChatImageB64 = null;
+                var st = document.getElementById("chatAttachStatus");
+                if (st) { st.style.display = "none"; st.innerText = ""; }
+                if (!resp.ok) throw new Error(data.detail || "Chat error");
+                window.agentChatSessionId = data.session_id;
+                var toolsHtml = "";
+                if (Array.isArray(data.tool_calls) && data.tool_calls.length > 0) {
+                    toolsHtml = '<div style="margin-bottom:6px;">' + data.tool_calls.map(function(tc) {
+                        return '<span class="chat-tool-badge">⚙ ' + escapeHtml(tc.agent + ':' + tc.tool) + '</span>';
+                    }).join("") + '</div>';
+                }
+                thinkingDiv.innerHTML = toolsHtml + escapeHtml(data.reply || "");
+            } catch (err) {
+                thinkingDiv.innerText = "⚠️ Error: " + err;
+            } finally {
+                if (sendBtn) sendBtn.disabled = false;
+                if (box) box.scrollTop = box.scrollHeight;
             }
         };
 

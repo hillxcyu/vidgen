@@ -35,7 +35,10 @@ steps:
       - '--port=8080'
       - '--memory=4Gi'
       - '--cpu=2'
-      - '--timeout=600'
+      - '--timeout=1800'
+      - '--no-cpu-throttling'
+      - '--session-affinity'
+      - '--cpu-boost'
 
 images:
   - 'asia-east1-docker.pkg.dev/$PROJECT_ID/vidgen-repo/vidgen-app:$COMMIT_SHA'

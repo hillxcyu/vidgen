@@ -29,7 +29,12 @@ from app.tools.video_parser import (
     analyze_clip_audio_tail,
     compute_transcript_metrics,
 )
-from app.tools.omni_client import generate_omni_clip, build_omni_control_string
+from app.tools.omni_client import (
+    generate_omni_clip,
+    build_omni_control_string,
+    upscale_omni_clip,
+    validate_upscale_transition,
+)
 from app.tools.stitcher import stitch_videos
 from app.tools.tts_client import split_wav_reference_chunks, synthesize_tts_wav
 
@@ -1316,9 +1321,18 @@ async def _execute_single_shot(
         )
     )
 
-    feedback: Optional[str] = None
+    feedback: Optional[str] = f"User Edit Goal: {shot.edit_goal}" if (shot.edit_goal and shot.edit_goal.strip()) else None
     detected_issues: Optional[List[str]] = None
     max_attempts = state.max_attempts or 2
+    effective_eval_criteria = shot.evaluation_criteria or ""
+    if shot.edit_goal and shot.edit_goal.strip():
+        goal_line = f"USER EDIT GOAL (MUST SATISFY): {shot.edit_goal.strip()}"
+        effective_eval_criteria = f"{goal_line}\n{effective_eval_criteria}".strip()
+    render_resolution = (
+        state.draft_resolution
+        if (state.draft_mode and str(state.resolution).lower() != str(state.draft_resolution).lower())
+        else state.resolution
+    )
 
     # In tpvg_tts mode, synthesize Gemini 3.8 TTS WAV for on-camera R2V shots (<= 3s x 5 chunks)
     shot_audio_refs_b64: Optional[List[str]] = state.reference_audio_b64 or None
@@ -1443,6 +1457,8 @@ async def _execute_single_shot(
             "has_reference_anchor": is_r2v_shot,
             "has_input_video_tail": is_extend_shot,
             "input_tail_seconds": round(prev_video_tail_sec, 2) if is_extend_shot else 0.0,
+            "resolution": render_resolution,
+            "draft_mode": bool(state.draft_mode),
         }
         state.log_event(
             agent="GeminiOmniFlash",
@@ -1471,7 +1487,7 @@ async def _execute_single_shot(
                 reference_audio_b64=shot_audio_refs_b64 if is_r2v_shot else None,
                 voice_transcript=shot.spoken_dialogue,
                 aspect_ratio=state.aspect_ratio,
-                resolution=state.resolution,
+                resolution=render_resolution,
                 duration=state.duration,
                 client=client,
             )
@@ -1494,7 +1510,7 @@ async def _execute_single_shot(
                     task="extend",
                     voice_transcript=shot.spoken_dialogue,
                     aspect_ratio=state.aspect_ratio,
-                    resolution=state.resolution,
+                    resolution=render_resolution,
                     duration=state.duration,
                     client=client,
                 )
@@ -1600,7 +1616,7 @@ async def _execute_single_shot(
             shot_index=shot.shot_index,
             prompt=optimized_shot_prompt,
             video_path=clip_filename,
-            evaluation_criteria=shot.evaluation_criteria,
+            evaluation_criteria=effective_eval_criteria,
             spoken_dialogue=shot.spoken_dialogue,
             reference_images_b64=state.reference_assets_b64 if state.reference_assets_b64 else None,
             prev_last_frame_b64=boundary_ref_b64,
@@ -1620,7 +1636,7 @@ async def _execute_single_shot(
         eval_log_details = {
             "shot_index": shot.shot_index,
             "video_path": f"/output/shot_{shot.shot_index}.mp4",
-            "criteria_evaluated": shot.evaluation_criteria,
+            "criteria_evaluated": effective_eval_criteria,
             "attempt": attempt + 1,
             "score": score,
             "best_score_so_far": best_score,
@@ -1628,6 +1644,7 @@ async def _execute_single_shot(
             "heard_transcript": eval_result.get("heard_transcript", ""),
             "speech_end_sec": eval_result.get("speech_end_sec"),
             "detected_internal_cuts": eval_result.get("detected_internal_cuts", 0),
+            "detected_genmedia_issues": list(eval_result.get("detected_genmedia_issues") or []),
             "transcript_wer": eval_result.get("transcript_wer"),
             "transcript_word_overlap": eval_result.get("transcript_word_overlap"),
             "audit_status": eval_result.get("audit_status", "OK"),
@@ -1666,10 +1683,70 @@ async def _execute_single_shot(
         shot.quality_score = round(best_score, 3) if best_score >= 0 else None
         shot.status = "completed"
         if best_eval_result is not None:
+            shot.detected_genmedia_issues = list(best_eval_result.get("detected_genmedia_issues") or [])
+            shot.transcript_wer = best_eval_result.get("transcript_wer")
             state.quality_rating = shot.quality_score
         return clip_filename
 
     return None
+
+
+async def _upscale_shot_clip_async(
+    shot: VideoShot,
+    state: PipelineState,
+    output_dir: str,
+    client: genai.Client,
+    event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Optional[str]:
+    """Promotes a winning draft shot clip via standalone `task='upscale'` (`360p->720p/1080p`)."""
+    if not shot.video_path or not os.path.exists(shot.video_path):
+        return shot.video_path
+    src_res = str(state.draft_resolution or "360p").strip().lower()
+    tgt_res = str(state.resolution or "720p").strip().lower()
+    if src_res == tgt_res:
+        return shot.video_path
+
+    validate_upscale_transition(src_res, tgt_res)
+    draft_archive = os.path.join(output_dir, f"shot_{shot.shot_index}_draft_{src_res}.mp4")
+    with open(shot.video_path, "rb") as fp:
+        draft_bytes = fp.read()
+    with open(draft_archive, "wb") as fp:
+        fp.write(draft_bytes)
+    shot.draft_video_path = draft_archive
+
+    up_bytes = await asyncio.to_thread(
+        upscale_omni_clip,
+        video_bytes_or_b64=draft_bytes,
+        target_resolution=tgt_res,
+        source_resolution=src_res,
+        client=client,
+    )
+    with open(shot.video_path, "wb") as fp:
+        fp.write(up_bytes)
+    frame_fn = os.path.join(output_dir, f"shot_{shot.shot_index}_last_frame.png")
+    try:
+        shot.extracted_last_frame_b64 = await asyncio.to_thread(extract_last_frame, shot.video_path, frame_fn)
+    except Exception:
+        pass
+
+    up_details = {
+        "shot_index": shot.shot_index,
+        "source_resolution": src_res,
+        "target_resolution": tgt_res,
+        "video_path": f"/output/shot_{shot.shot_index}.mp4",
+        "draft_video_path": f"/output/shot_{shot.shot_index}_draft_{src_res}.mp4",
+    }
+    state.log_event(agent="GeminiOmniUpscaler", action="UPSCALE_SHOT", details=up_details)
+    if event_callback:
+        event_callback({
+            "stage": "production_loop",
+            "agent": "GeminiOmniUpscaler",
+            "action": "UPSCALE_SHOT",
+            "shot_index": shot.shot_index,
+            "details": up_details,
+            "state": state.model_dump(),
+        })
+    return shot.video_path
 
 
 async def run_production_loop_async(
@@ -1835,6 +1912,30 @@ async def run_production_loop_async(
                     prev_video_tail_sec = 0.0
 
     valid_clips = [p for p in generated_clip_paths if os.path.exists(p) and os.path.getsize(p) > 0]
+    if (
+        state.draft_mode
+        and valid_clips
+        and not (is_stopped and is_stopped())
+        and str(state.resolution).strip().lower() != str(state.draft_resolution).strip().lower()
+    ):
+        up_sem = asyncio.Semaphore(max(1, Config.MAX_PARALLEL_SHOTS))
+
+        async def _upscale_worker(sh: VideoShot) -> None:
+            async with up_sem:
+                if is_stopped and is_stopped():
+                    return
+                await _upscale_shot_clip_async(
+                    shot=sh,
+                    state=state,
+                    output_dir=output_dir,
+                    client=client,
+                    event_callback=event_callback,
+                )
+
+        await asyncio.gather(
+            *(_upscale_worker(s) for s in state.shots if s.status == "completed" and s.video_path)
+        )
+
     if valid_clips and not (is_stopped and is_stopped()):
         stitched_filename = f"output_stitched_{len(valid_clips) * 10}s.mp4"
         stitched_path = os.path.join(output_dir, stitched_filename)
@@ -1922,3 +2023,138 @@ def run_pipeline(
 ) -> PipelineState:
     """End-to-end execution pipeline (Sync wrapper)."""
     return _safe_run_async(run_pipeline_async(state, output_dir=output_dir, client=client, event_callback=event_callback, is_stopped=is_stopped))
+
+
+async def regenerate_single_shot_async(
+    state: PipelineState,
+    shot_index: int,
+    goal: str = "",
+    output_dir: str = "/tmp/vidgen_output",
+    client: Optional[genai.Client] = None,
+    event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    is_stopped: Optional[Callable[[], bool]] = None,
+) -> PipelineState:
+    """Regenerates/edits a single shot (1-based `shot_index`) with a user goal and retry budget, then re-stitches."""
+    explicit_client_passed = client is not None
+    if client is None:
+        client = get_genai_client()
+    rater_client = client if explicit_client_passed else get_genai_client(timeout_ms=Config.RATER_TIMEOUT_MS)
+    os.makedirs(output_dir, exist_ok=True)
+
+    target_idx = next((i for i, s in enumerate(state.shots) if s.shot_index == shot_index), None)
+    if target_idx is None:
+        raise ValueError(f"Shot #{shot_index} not found in pipeline state.")
+
+    shot = state.shots[target_idx]
+    if goal and goal.strip():
+        shot.edit_goal = goal.strip()
+
+    eff_mode = _resolve_effective_shot_mode(state, shot, target_idx)
+    prev_frame_b64: Optional[str] = None
+    prev_last_frame_b64: Optional[str] = None
+    prev_clip_path: Optional[str] = None
+    prev_video_tail_b64: Optional[str] = None
+    prev_video_tail_sec: float = 0.0
+
+    if target_idx > 0:
+        prev_shot = state.shots[target_idx - 1]
+        cand_prev = prev_shot.video_path or os.path.join(output_dir, f"shot_{prev_shot.shot_index}.mp4")
+        if cand_prev and os.path.exists(cand_prev):
+            prev_clip_path = cand_prev
+            prev_frame_fn = os.path.join(output_dir, f"shot_{prev_shot.shot_index}_last_frame.png")
+            try:
+                prev_last_frame_b64 = await asyncio.to_thread(extract_last_frame, cand_prev, prev_frame_fn)
+                if eff_mode == "i2v_chaining":
+                    prev_frame_b64 = prev_last_frame_b64
+            except Exception:
+                pass
+            if eff_mode == "video_extend":
+                try:
+                    prev_video_tail_b64, prev_video_tail_sec = await asyncio.to_thread(
+                        extract_video_tail, cand_prev, Config.VIDEO_EXTEND_INPUT_SECONDS, False
+                    )
+                except Exception:
+                    pass
+
+    clip_p = await _execute_single_shot(
+        idx=target_idx,
+        shot=shot,
+        effective_mode=eff_mode,
+        state=state,
+        output_dir=output_dir,
+        prev_frame_b64=prev_frame_b64,
+        prev_last_frame_b64=prev_last_frame_b64,
+        prev_clip_path=prev_clip_path,
+        prev_video_tail_b64=prev_video_tail_b64,
+        prev_video_tail_sec=prev_video_tail_sec,
+        client=client,
+        rater_client=rater_client,
+        event_callback=event_callback,
+        is_stopped=is_stopped,
+    )
+
+    if clip_p and os.path.exists(clip_p) and not (is_stopped and is_stopped()):
+        if (
+            state.draft_mode
+            and str(state.resolution).strip().lower() != str(state.draft_resolution).strip().lower()
+        ):
+            await _upscale_shot_clip_async(
+                shot=shot,
+                state=state,
+                output_dir=output_dir,
+                client=client,
+                event_callback=event_callback,
+            )
+        frame_fn = os.path.join(output_dir, f"shot_{shot.shot_index}_last_frame.png")
+        try:
+            shot.extracted_last_frame_b64 = await asyncio.to_thread(extract_last_frame, clip_p, frame_fn)
+        except Exception:
+            pass
+
+    all_clips = [
+        s.video_path
+        for s in state.shots
+        if s.video_path and os.path.exists(s.video_path) and os.path.getsize(s.video_path) > 0
+    ]
+    if all_clips and not (is_stopped and is_stopped()):
+        stitched_filename = f"output_stitched_{len(all_clips) * 10}s.mp4"
+        stitched_path = os.path.join(output_dir, stitched_filename)
+        state.stitched_video_path = await asyncio.to_thread(stitch_videos, all_clips, stitched_path)
+        stitch_details = {
+            "clips_count": len(all_clips),
+            "output_path": f"/output/{stitched_filename}",
+            "final_duration": f"{len(all_clips) * 10}s",
+            "edited_shot_index": shot_index,
+        }
+        state.log_event(agent="FFMPEGStitcherTool", action="CONCATENATE_CLIPS", details=stitch_details)
+        if event_callback:
+            event_callback({
+                "stage": "completion",
+                "agent": "FFMPEGStitcherTool",
+                "action": "CONCATENATE_CLIPS",
+                "details": stitch_details,
+                "state": state.model_dump(),
+            })
+
+        if len(all_clips) >= 2 and state.stitched_video_path:
+            master_report = await evaluate_stitched_master(
+                stitched_video_path=state.stitched_video_path,
+                num_shots=len(all_clips),
+                shot_duration_sec=float(state.duration or 10),
+                original_intent=state.original_intent,
+                voice_transcript=state.voice_transcript,
+                reference_images_b64=state.reference_assets_b64 if state.reference_assets_b64 else None,
+                client=rater_client,
+            )
+            state.master_quality_report = master_report
+            state.log_event(agent="QualityRaterAgent", action="EVALUATE_MASTER_SEAMS", details=master_report)
+            if event_callback:
+                event_callback({
+                    "stage": "completion",
+                    "agent": "QualityRaterAgent",
+                    "action": "EVALUATE_MASTER_SEAMS",
+                    "details": master_report,
+                    "state": state.model_dump(),
+                })
+
+    return state

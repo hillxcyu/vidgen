@@ -472,3 +472,71 @@ def generate_omni_clip(
         raise RuntimeError(err_detail) from e
 
     return _create_fallback_mp4_bytes(formatted_prompt)
+
+
+SUPPORTED_UPSCALE_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "360p": ("720p", "1080p"),
+    "720p": ("1080p", "4k"),
+}
+
+
+def validate_upscale_transition(source_resolution: str, target_resolution: str) -> tuple[str, str]:
+    """Validates GA `gemini-omni-1.2-flash` standalone video upscale hops (`360p->720p/1080p`, `720p->1080p/4k`)."""
+    src = str(source_resolution or "360p").strip().lower()
+    tgt = str(target_resolution or "720p").strip().lower()
+    allowed = SUPPORTED_UPSCALE_TRANSITIONS.get(src)
+    if not allowed or tgt not in allowed:
+        raise ValueError(
+            f"Unsupported Omni upscale transition '{src}' -> '{tgt}'. "
+            f"Supported hops: 360p->(720p, 1080p), 720p->(1080p, 4k)."
+        )
+    return src, tgt
+
+
+def upscale_omni_clip(
+    video_bytes_or_b64: bytes | str,
+    target_resolution: str = "720p",
+    source_resolution: str = "360p",
+    model_override: Optional[str] = None,
+    client: Optional[genai.Client] = None,
+) -> bytes:
+    """Upscales an MP4 clip (<= 15s) via standalone `task='upscale'` on `gemini-omni-1.2-flash`."""
+    src_res, tgt_res = validate_upscale_transition(source_resolution, target_resolution)
+    if isinstance(video_bytes_or_b64, (bytes, bytearray)):
+        if len(video_bytes_or_b64) == 0:
+            raise ValueError("Cannot upscale empty video bytes.")
+        video_b64 = base64.b64encode(bytes(video_bytes_or_b64)).decode("utf-8")
+    elif isinstance(video_bytes_or_b64, str) and video_bytes_or_b64.strip():
+        video_b64 = video_bytes_or_b64.strip()
+    else:
+        raise ValueError("Provide non-empty MP4 bytes or base64 string to upscale_omni_clip.")
+
+    config = Config()
+    active_client = client or get_genai_client(timeout_ms=config.VIDEO_GEN_TIMEOUT_MS)
+    create_kwargs: dict[str, object] = {
+        "model": model_override or config.VIDEO_GEN_MODEL,
+        "input": [{"type": "video", "data": video_b64, "mime_type": "video/mp4"}],
+        "generation_config": {"video_config": {"task": "upscale"}},
+        "response_format": {"type": "video", "resolution": tgt_res},
+        "timeout": float(config.VIDEO_GEN_TIMEOUT_MS) / 1000.0,
+    }
+
+    interaction = active_client.interactions.create(**create_kwargs)
+    if hasattr(interaction, "output") and isinstance(interaction.output, bytes):
+        return interaction.output
+    if hasattr(interaction, "output") and isinstance(interaction.output, list):
+        for item in interaction.output:
+            raw = item.get("data") if isinstance(item, dict) else getattr(item, "data", None)
+            if raw:
+                return base64.b64decode(raw) if isinstance(raw, str) else raw
+    if hasattr(interaction, "outputs") and interaction.outputs:
+        for item in interaction.outputs:
+            raw = item.get("data") if isinstance(item, dict) else getattr(item, "data", None)
+            if raw:
+                return base64.b64decode(raw) if isinstance(raw, str) else raw
+    if hasattr(interaction, "output_video") and not callable(getattr(interaction, "output_video", None)):
+        ov = interaction.output_video
+        raw = ov.get("data") if isinstance(ov, dict) else getattr(ov, "data", None)
+        if raw:
+            return base64.b64decode(raw) if isinstance(raw, str) else raw
+    raise RuntimeError(f"Gemini Omni standalone upscale ({src_res} -> {tgt_res}) returned no video bytes.")

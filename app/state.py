@@ -9,8 +9,12 @@ class VideoShot(BaseModel):
     evaluation_criteria: Optional[str] = None
     mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend"]] = None
     video_path: Optional[str] = None
+    draft_video_path: Optional[str] = None
     extracted_last_frame_b64: Optional[str] = None
     quality_score: Optional[float] = None
+    detected_genmedia_issues: List[str] = Field(default_factory=list)
+    transcript_wer: Optional[float] = None
+    edit_goal: Optional[str] = None
     status: str = "pending"
 
 
@@ -30,6 +34,8 @@ class PipelineState(BaseModel):
     mode: Literal["reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts"] = "i2v_chaining"
     aspect_ratio: str = "16:9"
     resolution: str = "720p"
+    draft_mode: bool = False
+    draft_resolution: str = "360p"
     duration: int = 10
     max_attempts: int = Field(default=2, ge=1, le=5)
     voice_transcript: Optional[str] = None

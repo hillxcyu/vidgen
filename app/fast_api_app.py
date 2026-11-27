@@ -31,6 +31,7 @@ from a2a.server.tasks import InMemoryTaskStore
 from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService, Session
+from google.genai import types as genai_types
 
 from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
@@ -65,6 +66,7 @@ from app.agents.pipeline import (
     create_pipeline_agents,
     split_voice_transcript_across_shots,
     run_pipeline_async,
+    regenerate_single_shot_async,
 )
 
 load_dotenv()
@@ -141,14 +143,50 @@ class GenerateRequest(BaseModel):
     mode: Optional[str] = "i2v_chaining"
     aspect_ratio: Optional[str] = "16:9"
     resolution: Optional[str] = "720p"
+    draft_mode: Optional[bool] = False
+    draft_resolution: Optional[str] = "360p"
     duration: Optional[int] = 10
     max_attempts: Optional[int] = 2
     voice_transcript: Optional[str] = None
+    tts_model: Optional[str] = "gemini-3.8-flash-tts"
+    tts_voice: Optional[str] = "Kore"
+    tts_style: Optional[str] = ""
     reference_assets_b64: Optional[List[str]] = None
     reference_audio_b64: Optional[List[str]] = None
     storyboard: Optional[List[Dict[str, Any]]] = None
     run_id: Optional[str] = None
     session_id: Optional[str] = None
+
+
+class ShotRegenerateRequest(BaseModel):
+    run_id: Optional[str] = None
+    session_id: Optional[str] = None
+    shot_index: int
+    goal: str = ""
+    prompt: Optional[str] = None
+    spoken_dialogue: Optional[str] = None
+    mode_override: Optional[str] = None
+    max_attempts: Optional[int] = 3
+    draft_mode: Optional[bool] = False
+    draft_resolution: Optional[str] = "360p"
+    resolution: Optional[str] = "720p"
+    aspect_ratio: Optional[str] = "16:9"
+    duration: Optional[int] = 10
+    mode: Optional[str] = None
+    tts_model: Optional[str] = "gemini-3.8-flash-tts"
+    tts_voice: Optional[str] = "Kore"
+    tts_style: Optional[str] = ""
+    reference_assets_b64: Optional[List[str]] = None
+    reference_audio_b64: Optional[List[str]] = None
+    shots: Optional[List[Dict[str, Any]]] = None
+    original_intent: Optional[str] = None
+
+
+class AgentChatRequest(BaseModel):
+    message: str
+    session_id: Optional[str] = None
+    image_b64: Optional[str] = None
+    run_context: Optional[Dict[str, Any]] = None
 
 
 @contextlib.asynccontextmanager
@@ -362,9 +400,14 @@ async def start_pipeline_endpoint(req: GenerateRequest):
             "mode": req.mode or "i2v_chaining",
             "aspect_ratio": req.aspect_ratio or "16:9",
             "resolution": req.resolution or "720p",
+            "draft_mode": bool(req.draft_mode),
+            "draft_resolution": req.draft_resolution or "360p",
             "duration": req.duration or 10,
             "max_attempts": req.max_attempts or 2,
             "voice_transcript": req.voice_transcript,
+            "tts_model": req.tts_model or "gemini-3.8-flash-tts",
+            "tts_voice": req.tts_voice or "Kore",
+            "tts_style": req.tts_style or "",
             "reference_assets_b64": req.reference_assets_b64 or [],
             "reference_audio_b64": req.reference_audio_b64 or [],
             "storyboard": req.storyboard or [],
@@ -422,11 +465,32 @@ async def stop_pipeline_endpoint(session_id: str):
     }
 
 
+def _mark_orphaned_session_if_needed(session: Session) -> bool:
+    """Marks a GCS-restored 'running' session as 'interrupted' if no live background task exists."""
+    if session.state.get("status") != "running":
+        return False
+    task = active_tasks.get(session.id)
+    if task is not None and not task.done():
+        return False
+    session.state["status"] = "interrupted"
+    session.state["error"] = "Previous server instance recycled before completion. Please re-run or edit individual shots."
+    logs = session.state.setdefault("trajectory_logs", [])
+    if not logs or logs[-1].get("action") != "PIPELINE_INTERRUPTED":
+        logs.append({
+            "step": session.state.get("step", 0),
+            "agent": "OrchestratorAgent",
+            "action": "PIPELINE_INTERRUPTED",
+            "details": {"error": session.state["error"]},
+        })
+    return True
+
+
 @app.get("/api/pipeline/session/{session_id}")
 async def get_adk_session_status(session_id: str):
     session = await get_or_restore_adk_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="ADK Session not found")
+    _mark_orphaned_session_if_needed(session)
     return {
         "session_id": session.id,
         "status": session.state.get("status", "unknown"),
@@ -439,6 +503,7 @@ async def get_adk_session_status(session_id: str):
             "mode": session.state.get("mode"),
             "aspect_ratio": session.state.get("aspect_ratio"),
             "resolution": session.state.get("resolution"),
+            "draft_mode": session.state.get("draft_mode", False),
             "duration": session.state.get("duration")
         }
     }
@@ -449,6 +514,7 @@ async def stream_adk_pipeline(session_id: str):
     session = await get_or_restore_adk_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="ADK Session not found")
+    _mark_orphaned_session_if_needed(session)
 
     async def event_generator():
         queue = asyncio.Queue()
@@ -464,7 +530,7 @@ async def stream_adk_pipeline(session_id: str):
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=1.0)
                     yield f"data: {json.dumps(event)}\n\n"
-                    if event.get("action") in ["COMPLETE_PIPELINE", "PIPELINE_FAILED", "PIPELINE_STOPPED"]:
+                    if event.get("action") in ["COMPLETE_PIPELINE", "PIPELINE_FAILED", "PIPELINE_STOPPED", "PIPELINE_INTERRUPTED"]:
                         break
                 except asyncio.TimeoutError:
                     yield f": keepalive\n\n"
@@ -485,9 +551,14 @@ async def run_adk_pipeline_background(adk_session: Session):
     mode = state_dict.get("mode", "i2v_chaining")
     aspect_ratio = state_dict.get("aspect_ratio", "16:9")
     resolution = state_dict.get("resolution", "720p")
+    draft_mode = bool(state_dict.get("draft_mode", False))
+    draft_resolution = state_dict.get("draft_resolution", "360p")
     duration = state_dict.get("duration", 10)
     max_attempts = state_dict.get("max_attempts", 2)
     voice_transcript = state_dict.get("voice_transcript")
+    tts_model = state_dict.get("tts_model", "gemini-3.8-flash-tts")
+    tts_voice = state_dict.get("tts_voice", "Kore")
+    tts_style = state_dict.get("tts_style", "")
     reference_assets_b64 = state_dict.get("reference_assets_b64", [])
     reference_audio_b64 = state_dict.get("reference_audio_b64", [])
     raw_storyboard = state_dict.get("storyboard", [])
@@ -499,12 +570,14 @@ async def run_adk_pipeline_background(adk_session: Session):
         "GENERATE_STORYBOARD": 3,
         "OPTIMIZE_PROMPT": 4,
         "AUDIT_PROMPT": 5,
+        "SYNTHESIZE_TTS": 5,
         "RENDER_CLIP": 6,
         "VERIFY_R2V_SCENE_OPENING": 6,
         "VERIFY_SEAM_CONTINUITY": 6,
         "EVALUATE_QUALITY": 7,
         "EXTRACT_TERMINAL_FRAME": 8,
         "EXTRACT_VIDEO_TAIL": 8,
+        "UPSCALE_SHOT": 8,
         "CONCATENATE_CLIPS": 9,
         "EVALUATE_MASTER_SEAMS": 9,
     }
@@ -514,7 +587,7 @@ async def run_adk_pipeline_background(adk_session: Session):
         num_shots = max(1, min(10, shots or 3))
         valid_mode = (
             mode
-            if mode in ["reference", "i2v_chaining", "video_extend", "hybrid"]
+            if mode in ["reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts"]
             else "i2v_chaining"
         )
         parsed_sb: List[StoryboardEntry] = []
@@ -542,9 +615,14 @@ async def run_adk_pipeline_background(adk_session: Session):
             mode=valid_mode,
             aspect_ratio=aspect_ratio or "16:9",
             resolution=resolution or "720p",
+            draft_mode=draft_mode,
+            draft_resolution=draft_resolution or "360p",
             duration=duration or 10,
             max_attempts=max_attempts or 2,
             voice_transcript=voice_transcript,
+            tts_model=tts_model or "gemini-3.8-flash-tts",
+            tts_voice=tts_voice or "Kore",
+            tts_style=tts_style or "",
             reference_assets_b64=reference_assets_b64,
             reference_audio_b64=reference_audio_b64,
             storyboard=parsed_sb,
@@ -608,6 +686,9 @@ async def run_adk_pipeline_background(adk_session: Session):
                     "evaluation_criteria": s.evaluation_criteria,
                     "mode_override": s.mode_override,
                     "quality_score": s.quality_score,
+                    "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
+                    "transcript_wer": s.transcript_wer,
+                    "edit_goal": s.edit_goal,
                     "video_path": f"/output/shot_{s.shot_index}.mp4",
                     "video_url": f"/output/shot_{s.shot_index}.mp4",
                     "frame_path": f"/output/shot_{s.shot_index}_last_frame.png",
@@ -620,6 +701,9 @@ async def run_adk_pipeline_background(adk_session: Session):
             result_summary = {
                 "status": "completed",
                 "run_id": target_run_id,
+                "draft_mode": draft_mode,
+                "draft_resolution": draft_resolution,
+                "resolution": resolution,
                 "stitched_video": f"/output/{stitched_filename}",
                 "stitched_video_url": f"/output/{stitched_filename}",
                 "stitched_video_path": f"/output/{stitched_filename}",
@@ -673,6 +757,362 @@ async def run_adk_pipeline_background(adk_session: Session):
             },
             state_dict,
         )
+
+
+def _ensure_local_shot_clip(shot_meta: Dict[str, Any], shot_idx: int) -> Optional[str]:
+    """Ensures an existing shot MP4 is available on disk in OUTPUT_DIR (downloading from GCS if needed)."""
+    local_path = os.path.join(OUTPUT_DIR, f"shot_{shot_idx}.mp4")
+    if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+        return local_path
+    src_url = str(shot_meta.get("video_url") or shot_meta.get("video_path") or "")
+    if src_url.startswith("/output/"):
+        cand = os.path.join(OUTPUT_DIR, os.path.basename(src_url.split("?")[0]))
+        if os.path.exists(cand) and os.path.getsize(cand) > 0:
+            return cand
+    if src_url.startswith("gs://"):
+        try:
+            without = src_url[5:]
+            bname, bpath = without.split("/", 1)
+            sc = get_storage_client()
+            sc.bucket(bname).blob(bpath).download_to_filename(local_path)
+            if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+                return local_path
+        except Exception as dl_err:
+            print(f"[ShotRegenerate] GCS download fallback warning for shot {shot_idx}: {dl_err}")
+    return local_path if os.path.exists(local_path) else None
+
+
+async def run_shot_regenerate_background(adk_session: Session):
+    """Background worker for single-shot goal-driven edit/regenerate + re-stitch."""
+    state_dict = adk_session.state
+    session_id = adk_session.id
+    shot_index = int(state_dict.get("shot_index", 1))
+    goal = str(state_dict.get("goal", "") or "")
+    target_run_id = state_dict.get("target_run_id") or session_id
+    max_attempts = max(1, min(5, int(state_dict.get("max_attempts", 3) or 3)))
+    draft_mode = bool(state_dict.get("draft_mode", False))
+    draft_resolution = state_dict.get("draft_resolution") or "360p"
+    resolution = state_dict.get("resolution") or "720p"
+    aspect_ratio = state_dict.get("aspect_ratio") or "16:9"
+    duration = int(state_dict.get("duration") or 10)
+    mode = state_dict.get("mode") or "i2v_chaining"
+    valid_mode = mode if mode in ["reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts"] else "i2v_chaining"
+
+    action_step_map: Dict[str, int] = {
+        "OPTIMIZE_PROMPT": 4,
+        "AUDIT_PROMPT": 5,
+        "SYNTHESIZE_TTS": 5,
+        "RENDER_CLIP": 6,
+        "VERIFY_R2V_SCENE_OPENING": 6,
+        "VERIFY_SEAM_CONTINUITY": 6,
+        "EVALUATE_QUALITY": 7,
+        "UPSCALE_SHOT": 8,
+        "CONCATENATE_CLIPS": 9,
+        "EVALUATE_MASTER_SEAMS": 9,
+    }
+
+    try:
+        client = get_genai_client()
+        raw_shots: List[Dict[str, Any]] = list(state_dict.get("shots") or [])
+        if not raw_shots:
+            saved = await asyncio.to_thread(get_saved_runs, OUTPUT_DIR)
+            matched = next((r for r in saved if r.get("run_id") == target_run_id), None)
+            if matched:
+                raw_shots = list(matched.get("shots") or [])
+                if not state_dict.get("original_intent"):
+                    state_dict["original_intent"] = matched.get("original_intent", "")
+
+        video_shots: List[VideoShot] = []
+        for idx, sm in enumerate(raw_shots):
+            s_idx = int(sm.get("shot_index", idx + 1))
+            local_p = await asyncio.to_thread(_ensure_local_shot_clip, sm, s_idx)
+            s_prompt = sm.get("prompt", f"Shot {s_idx}")
+            s_dialogue = sm.get("spoken_dialogue")
+            s_mode_ov = sm.get("mode_override")
+            s_goal = sm.get("edit_goal")
+            if s_idx == shot_index:
+                if state_dict.get("override_prompt"):
+                    s_prompt = state_dict["override_prompt"]
+                if state_dict.get("override_dialogue") is not None:
+                    s_dialogue = state_dict["override_dialogue"]
+                if state_dict.get("override_mode") is not None:
+                    s_mode_ov = state_dict["override_mode"] or None
+                if goal:
+                    s_goal = goal
+            video_shots.append(
+                VideoShot(
+                    shot_index=s_idx,
+                    prompt=s_prompt,
+                    spoken_dialogue=s_dialogue,
+                    evaluation_criteria=sm.get("evaluation_criteria"),
+                    mode_override=s_mode_ov if s_mode_ov in ("reference", "i2v_chaining", "video_extend") else None,
+                    video_path=local_p,
+                    quality_score=sm.get("quality_score"),
+                    detected_genmedia_issues=list(sm.get("detected_genmedia_issues") or []),
+                    transcript_wer=sm.get("transcript_wer"),
+                    edit_goal=s_goal,
+                    status="pending" if s_idx == shot_index else sm.get("status", "completed"),
+                )
+            )
+
+        if not any(s.shot_index == shot_index for s in video_shots):
+            video_shots.append(
+                VideoShot(
+                    shot_index=shot_index,
+                    prompt=state_dict.get("override_prompt") or state_dict.get("original_intent") or f"Shot {shot_index}",
+                    spoken_dialogue=state_dict.get("override_dialogue"),
+                    mode_override=state_dict.get("override_mode") if state_dict.get("override_mode") in ("reference", "i2v_chaining", "video_extend") else None,
+                    edit_goal=goal or None,
+                    status="pending",
+                )
+            )
+
+        pipeline_state = PipelineState(
+            original_intent=state_dict.get("original_intent") or f"Edit Shot #{shot_index}",
+            num_shots=len(video_shots),
+            mode=valid_mode,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            draft_mode=draft_mode,
+            draft_resolution=draft_resolution,
+            duration=duration,
+            max_attempts=max_attempts,
+            voice_transcript=" ".join(s.spoken_dialogue for s in video_shots if s.spoken_dialogue) or None,
+            tts_model=state_dict.get("tts_model") or "gemini-3.8-flash-tts",
+            tts_voice=state_dict.get("tts_voice") or "Kore",
+            tts_style=state_dict.get("tts_style") or "",
+            reference_assets_b64=state_dict.get("reference_assets_b64") or [],
+            reference_audio_b64=state_dict.get("reference_audio_b64") or [],
+            shots=video_shots,
+        )
+
+        broadcast_log(
+            session_id,
+            {
+                "step": 4,
+                "agent": "OrchestratorAgent",
+                "action": "REGENERATE_SHOT_START",
+                "details": {
+                    "shot_index": shot_index,
+                    "goal": goal,
+                    "max_attempts": max_attempts,
+                    "draft_mode": draft_mode,
+                },
+            },
+            state_dict,
+        )
+
+        def _on_event(ev: Dict[str, Any]) -> None:
+            action = ev.get("action", "PIPELINE_EVENT")
+            agent = ev.get("agent", "OrchestratorAgent")
+            step_num = action_step_map.get(action, state_dict.get("step", 4))
+            broadcast_log(
+                session_id,
+                {"step": step_num, "agent": agent, "action": action, "details": ev.get("details") or {}},
+                state_dict,
+            )
+
+        pipeline_state = await regenerate_single_shot_async(
+            state=pipeline_state,
+            shot_index=shot_index,
+            goal=goal,
+            output_dir=OUTPUT_DIR,
+            client=client,
+            event_callback=_on_event,
+            is_stopped=lambda: state_dict.get("status") == "stopped",
+        )
+
+        if state_dict.get("status") != "stopped":
+            ts_bust = int(asyncio.get_event_loop().time() * 1000)
+            stitched_fn = os.path.basename(pipeline_state.stitched_video_path) if pipeline_state.stitched_video_path else f"output_stitched_{len(pipeline_state.shots) * 10}s.mp4"
+            shots_data = [
+                {
+                    "shot_index": s.shot_index,
+                    "prompt": s.prompt,
+                    "spoken_dialogue": s.spoken_dialogue,
+                    "evaluation_criteria": s.evaluation_criteria,
+                    "mode_override": s.mode_override,
+                    "quality_score": s.quality_score,
+                    "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
+                    "transcript_wer": s.transcript_wer,
+                    "edit_goal": s.edit_goal,
+                    "video_path": f"/output/shot_{s.shot_index}.mp4?v={ts_bust}",
+                    "video_url": f"/output/shot_{s.shot_index}.mp4?v={ts_bust}",
+                    "frame_path": f"/output/shot_{s.shot_index}_last_frame.png?v={ts_bust}",
+                    "frame_url": f"/output/shot_{s.shot_index}_last_frame.png?v={ts_bust}",
+                    "status": s.status,
+                }
+                for s in pipeline_state.shots
+            ]
+            result_summary = {
+                "status": "completed",
+                "run_id": target_run_id,
+                "edited_shot_index": shot_index,
+                "edit_goal": goal,
+                "draft_mode": draft_mode,
+                "resolution": resolution,
+                "stitched_video": f"/output/{stitched_fn}?v={ts_bust}",
+                "stitched_video_url": f"/output/{stitched_fn}?v={ts_bust}",
+                "stitched_video_path": f"/output/{stitched_fn}?v={ts_bust}",
+                "final_duration": f"{len(shots_data) * 10}s",
+                "shots": shots_data,
+                "master_quality_report": pipeline_state.master_quality_report,
+            }
+            state_dict["status"] = "completed"
+            state_dict["result"] = result_summary
+            broadcast_log(
+                session_id,
+                {"step": 9, "agent": "OrchestratorAgent", "action": "COMPLETE_PIPELINE", "details": result_summary},
+                state_dict,
+            )
+            if pipeline_state.stitched_video_path and os.path.exists(pipeline_state.stitched_video_path):
+                await asyncio.to_thread(
+                    save_run,
+                    run_id=target_run_id,
+                    original_intent=pipeline_state.original_intent,
+                    num_shots=len(shots_data),
+                    mode=valid_mode,
+                    stitched_video_path=pipeline_state.stitched_video_path,
+                    shots=shots_data,
+                    trajectory_logs=state_dict.get("trajectory_logs", []),
+                    voice_transcript=pipeline_state.voice_transcript,
+                    aspect_ratio=aspect_ratio,
+                    resolution=resolution,
+                    duration=duration,
+                    output_dir=OUTPUT_DIR,
+                    master_quality_report=pipeline_state.master_quality_report,
+                )
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        state_dict["status"] = "failed"
+        state_dict["error"] = str(e)
+        broadcast_log(
+            session_id,
+            {"step": 0, "agent": "OrchestratorAgent", "action": "PIPELINE_FAILED", "details": {"error": str(e)}},
+            state_dict,
+        )
+
+
+@app.post("/api/pipeline/shot/regenerate")
+async def regenerate_shot_endpoint(req: ShotRegenerateRequest):
+    """Starts a single-shot goal-driven generate->eval->retry loop and returns an SSE session_id."""
+    initial_state = {
+        "target_run_id": req.run_id or req.session_id,
+        "shot_index": req.shot_index,
+        "goal": req.goal,
+        "override_prompt": req.prompt,
+        "override_dialogue": req.spoken_dialogue,
+        "override_mode": req.mode_override,
+        "max_attempts": req.max_attempts or 3,
+        "draft_mode": bool(req.draft_mode),
+        "draft_resolution": req.draft_resolution or "360p",
+        "resolution": req.resolution or "720p",
+        "aspect_ratio": req.aspect_ratio or "16:9",
+        "duration": req.duration or 10,
+        "mode": req.mode or "i2v_chaining",
+        "tts_model": req.tts_model or "gemini-3.8-flash-tts",
+        "tts_voice": req.tts_voice or "Kore",
+        "tts_style": req.tts_style or "",
+        "reference_assets_b64": req.reference_assets_b64 or [],
+        "reference_audio_b64": req.reference_audio_b64 or [],
+        "shots": req.shots or [],
+        "original_intent": req.original_intent or "",
+        "status": "running",
+        "step": 4,
+        "trajectory_logs": [],
+        "result": None,
+    }
+    adk_session = await adk_session_service.create_session(
+        app_name="vidgen-omni",
+        user_id="xcyu",
+        state=initial_state,
+    )
+    task = asyncio.create_task(run_shot_regenerate_background(adk_session))
+    active_tasks[adk_session.id] = task
+    return {
+        "session_id": adk_session.id,
+        "shot_index": req.shot_index,
+        "status": "running",
+    }
+
+
+@app.post("/api/agent/chat")
+async def agent_chat_endpoint(req: AgentChatRequest):
+    """Direct interactive chat with the ADK `vidgen_orchestrator` and sub-agents."""
+    from app.agent import app as adk_app
+
+    user_id = "xcyu"
+    chat_session_id = req.session_id if (req.session_id and req.session_id not in ("null", "undefined", "")) else None
+    existing = None
+    if chat_session_id:
+        try:
+            existing = await adk_session_service.get_session(
+                app_name=adk_app.name,
+                user_id=user_id,
+                session_id=chat_session_id,
+            )
+        except Exception:
+            existing = None
+
+    if not existing:
+        existing = await adk_session_service.create_session(
+            app_name=adk_app.name,
+            user_id=user_id,
+            session_id=chat_session_id,
+        )
+    chat_session_id = existing.id
+
+    runner = Runner(app=adk_app, session_service=adk_session_service)
+    parts: List[genai_types.Part] = []
+    if req.image_b64:
+        decoded = decode_valid_image_b64(req.image_b64)
+        if decoded:
+            parts.append(genai_types.Part.from_bytes(data=decoded[0], mime_type=decoded[1]))
+
+    prompt_text = req.message.strip()
+    if req.run_context:
+        ctx_json = json.dumps(req.run_context, ensure_ascii=False)[:2500]
+        prompt_text = f"[Active Studio Context]\n{ctx_json}\n\n[User Message]\n{prompt_text}"
+    parts.append(genai_types.Part.from_text(text=prompt_text))
+    user_content = genai_types.Content(role="user", parts=parts)
+
+    reply_chunks: List[str] = []
+    tool_calls: List[Dict[str, Any]] = []
+    media_urls: List[str] = []
+
+    try:
+        async for event in runner.run_async(
+            user_id=user_id,
+            session_id=chat_session_id,
+            new_message=user_content,
+        ):
+            author = getattr(event, "author", "vidgen_orchestrator")
+            content = getattr(event, "content", None)
+            if not content or not getattr(content, "parts", None):
+                continue
+            for p in content.parts:
+                fc = getattr(p, "function_call", None)
+                if fc is not None:
+                    tool_calls.append({"agent": author, "tool": getattr(fc, "name", "tool")})
+                txt = getattr(p, "text", None)
+                if txt and author != "user":
+                    reply_chunks.append(txt)
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"Agent chat error: {err}") from err
+
+    reply_text = "\n\n".join(c.strip() for c in reply_chunks if c and c.strip()) or "(Agent completed without text output.)"
+    import re as _re
+    for m in _re.findall(r"(?:/output/|/api/gcs/)[^\s\"')]+", reply_text):
+        if m not in media_urls:
+            media_urls.append(m)
+
+    return {
+        "session_id": chat_session_id,
+        "reply": reply_text,
+        "tool_calls": tool_calls,
+        "media_urls": media_urls,
+    }
 
 
 @app.get("/api/runs")
