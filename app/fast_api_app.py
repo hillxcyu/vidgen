@@ -482,6 +482,10 @@ def _mark_orphaned_session_if_needed(session: Session) -> bool:
             "action": "PIPELINE_INTERRUPTED",
             "details": {"error": session.state["error"]},
         })
+    try:
+        asyncio.create_task(asyncio.to_thread(persist_session_state, session.id, session.state))
+    except Exception:
+        pass
     return True
 
 

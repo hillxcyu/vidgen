@@ -1939,6 +1939,9 @@
                             window.connectToSessionStream(savedSessionId);
                         } else if (sessionData.status === "completed" && sessionData.result) {
                             renderCompletedPipelineResult(sessionData.result, savedSessionId);
+                            localStorage.removeItem("vidgen_active_session_id");
+                        } else {
+                            localStorage.removeItem("vidgen_active_session_id");
                         }
                     } else {
                         console.warn("Session expired or not found:", savedSessionId);
