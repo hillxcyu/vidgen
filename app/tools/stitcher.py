@@ -75,8 +75,8 @@ def _stitch_filter_complex(
         filter_parts.append(
             f"[{idx}:v:0]scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,"
-            f"fps={fps_int},settb=1/{fps_int},format=yuv420p,setsar=1,"
-            f"trim=duration={d_idx:.6f},setpts=PTS-STARTPTS[v{idx}]"
+            f"trim=duration={d_idx:.6f},setpts=PTS-STARTPTS,"
+            f"fps={fps_int},settb=1/{fps_int},format=yuv420p,setsar=1[v{idx}]"
         )
         if any_have_audio:
             if has_audio_flags[idx]:
@@ -95,9 +95,11 @@ def _stitch_filter_complex(
         cum_dur = durations[0]
         for idx in range(1, n):
             offset = max(0.0, cum_dur - xf_dur)
-            out_v = "[outv]" if idx == n - 1 else f"[vx{idx}]"
+            is_last = idx == n - 1
+            out_v = "[outv]" if is_last else f"[vx{idx}]"
+            cfr_suffix = "" if is_last else f",fps={fps_int},settb=1/{fps_int}"
             filter_parts.append(
-                f"{prev_v}[v{idx}]xfade=transition=fade:duration={xf_dur:.4f}:offset={offset:.4f}{out_v}"
+                f"{prev_v}[v{idx}]xfade=transition=fade:duration={xf_dur:.4f}:offset={offset:.4f}{cfr_suffix}{out_v}"
             )
             cum_dur = offset + durations[idx]
             prev_v = out_v
@@ -170,6 +172,15 @@ def stitch_videos(
             _stitch_filter_complex(video_paths, abs_out, crossfade_seconds=crossfade_seconds)
             return abs_out
         except subprocess.CalledProcessError as re_err:
+            if crossfade_seconds > 0.0:
+                try:
+                    _stitch_filter_complex(video_paths, abs_out, crossfade_seconds=0.0)
+                    return abs_out
+                except subprocess.CalledProcessError as concat_err:
+                    raise RuntimeError(
+                        f"FFMPEG audio-crossfade and concat fallback stitching failed: "
+                        f"{concat_err.stderr.decode('utf-8', errors='ignore')}"
+                    ) from concat_err
             raise RuntimeError(
                 f"FFMPEG audio-crossfade stitching failed: {re_err.stderr.decode('utf-8', errors='ignore')}"
             ) from re_err

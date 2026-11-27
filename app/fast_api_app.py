@@ -582,6 +582,7 @@ async def run_adk_pipeline_background(adk_session: Session):
         "EXTRACT_TERMINAL_FRAME": 8,
         "EXTRACT_VIDEO_TAIL": 8,
         "UPSCALE_SHOT": 8,
+        "STITCHING_CLIPS": 9,
         "CONCATENATE_CLIPS": 9,
         "EVALUATE_MASTER_SEAMS": 9,
     }
@@ -811,6 +812,7 @@ async def run_shot_regenerate_background(adk_session: Session):
         "VERIFY_SEAM_CONTINUITY": 6,
         "EVALUATE_QUALITY": 7,
         "UPSCALE_SHOT": 8,
+        "STITCHING_CLIPS": 9,
         "CONCATENATE_CLIPS": 9,
         "EVALUATE_MASTER_SEAMS": 9,
     }

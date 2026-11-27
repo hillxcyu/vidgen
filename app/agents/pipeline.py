@@ -1939,6 +1939,17 @@ async def run_production_loop_async(
     if valid_clips and not (is_stopped and is_stopped()):
         stitched_filename = f"output_stitched_{len(valid_clips) * 10}s.mp4"
         stitched_path = os.path.join(output_dir, stitched_filename)
+        if event_callback:
+            event_callback({
+                "stage": "completion",
+                "agent": "FFMPEGStitcherTool",
+                "action": "STITCHING_CLIPS",
+                "details": {
+                    "clips_count": len(valid_clips),
+                    "status": "stitching",
+                },
+                "state": state.model_dump(),
+            })
         state.stitched_video_path = await asyncio.to_thread(stitch_videos, valid_clips, stitched_path)
         stitch_details = {
             "clips_count": len(valid_clips),
@@ -2119,6 +2130,18 @@ async def regenerate_single_shot_async(
     if all_clips and not (is_stopped and is_stopped()):
         stitched_filename = f"output_stitched_{len(all_clips) * 10}s.mp4"
         stitched_path = os.path.join(output_dir, stitched_filename)
+        if event_callback:
+            event_callback({
+                "stage": "completion",
+                "agent": "FFMPEGStitcherTool",
+                "action": "STITCHING_CLIPS",
+                "details": {
+                    "clips_count": len(all_clips),
+                    "edited_shot_index": shot_index,
+                    "status": "stitching",
+                },
+                "state": state.model_dump(),
+            })
         state.stitched_video_path = await asyncio.to_thread(stitch_videos, all_clips, stitched_path)
         stitch_details = {
             "clips_count": len(all_clips),
