@@ -54,6 +54,10 @@ def test_ui_exposes_new_studio_controls(client):
         "masterAuditCard",
         "shotEditModal",
         "agentChatDrawer",
+        "liveScreenplayBox",
+        "applyLiveShotEvent",
+        "shot-mini-steps",
+        "rater-comment-box",
     ):
         assert elem_id in html, f"Missing UI element: {elem_id}"
 

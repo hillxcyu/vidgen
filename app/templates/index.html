@@ -497,6 +497,85 @@
             font-size: 11px;
             margin: 2px 4px 2px 0;
         }
+        /* Live Shot Progress Steps & Collapsible Prompt/Rater Blocks */
+        .shot-status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: rgba(56, 189, 248, 0.14);
+            color: #7dd3fc;
+            border: 1px solid rgba(56, 189, 248, 0.35);
+        }
+        .shot-status-pill.done {
+            background: rgba(16, 185, 129, 0.16);
+            color: #6ee7b7;
+            border-color: rgba(16, 185, 129, 0.4);
+        }
+        .shot-status-pill.active {
+            background: rgba(245, 158, 11, 0.16);
+            color: #fcd34d;
+            border-color: rgba(245, 158, 11, 0.45);
+        }
+        .shot-mini-steps {
+            display: flex;
+            gap: 4px;
+            margin: 6px 0 10px 0;
+        }
+        .shot-mini-step {
+            flex: 1;
+            text-align: center;
+            font-size: 10px;
+            padding: 3px 4px;
+            border-radius: 5px;
+            background: #0f172a;
+            color: #64748b;
+            border: 1px solid #1e293b;
+        }
+        .shot-mini-step.done {
+            background: rgba(16, 185, 129, 0.16);
+            color: #6ee7b7;
+            border-color: rgba(16, 185, 129, 0.35);
+        }
+        .shot-mini-step.active {
+            background: rgba(56, 189, 248, 0.18);
+            color: #7dd3fc;
+            border-color: #38bdf8;
+        }
+        .shot-fold {
+            background: #0b1120;
+            border: 1px solid #1e293b;
+            border-radius: 8px;
+            padding: 6px 10px;
+            margin: 6px 0;
+            font-size: 12px;
+        }
+        .shot-fold summary {
+            cursor: pointer;
+            color: #93c5fd;
+            font-weight: 600;
+            user-select: none;
+        }
+        .rater-comment-box {
+            background: rgba(244, 114, 182, 0.08);
+            border: 1px solid rgba(244, 114, 182, 0.28);
+            border-radius: 8px;
+            padding: 8px 10px;
+            margin-top: 8px;
+            font-size: 12px;
+            color: #e2e8f0;
+        }
+        .screenplay-banner {
+            background: rgba(99, 102, 241, 0.09);
+            border: 1px solid rgba(99, 102, 241, 0.3);
+            border-radius: 10px;
+            padding: 10px 14px;
+            margin: 12px 0;
+            font-size: 12px;
+        }
         /* Shot Edit Modal */
         .modal-backdrop {
             position: fixed;
@@ -826,16 +905,22 @@
                     📌 Pin Run to Showcase (GCS)
                 </button>
             </div>
-            <video id="stitchedVideo" controls autoplay preload="metadata"></video>
-            
-            <div class="action-row" style="align-items: center;">
-                <a id="downloadBtn" download="output_stitched.mp4" class="btn-secondary" style="text-decoration: none; color: #fff;">💾 Download Stitched MP4 Video</a>
-                <span id="pinStatusMsg" style="font-size: 13px; color: #34d399; margin-left: 12px;"></span>
+            <div id="stitchedVideoWrapper">
+                <video id="stitchedVideo" controls autoplay preload="metadata"></video>
+                <div class="action-row" style="align-items: center;">
+                    <a id="downloadBtn" download="output_stitched.mp4" class="btn-secondary" style="text-decoration: none; color: #fff;">💾 Download Stitched MP4 Video</a>
+                    <span id="pinStatusMsg" style="font-size: 13px; color: #34d399; margin-left: 12px;"></span>
+                </div>
             </div>
 
             <div class="master-audit-card" id="masterAuditCard" style="display: none;"></div>
 
-            <h3 style="margin-top: 28px;">🎞️ Individual Shot Breakdown, Orchestrator Criteria & Terminal Frames</h3>
+            <details class="screenplay-banner" id="liveScreenplayBox" style="display: none;">
+                <summary style="cursor: pointer; font-weight: 700; color: #a5b4fc;">📝 Screenwriter Draft (click to expand)</summary>
+                <pre id="liveScreenplayText" style="white-space: pre-wrap; font-family: inherit; margin: 8px 0 0 0; color: #cbd5e1; line-height: 1.5;"></pre>
+            </details>
+
+            <h3 style="margin-top: 22px;">🎞️ Live Shot Production Cards (Screenwriting → Prompt → Render → Auto-Rater)</h3>
             <div class="shots-grid" id="shotsGrid"></div>
         </div>
     </div>
@@ -1252,8 +1337,11 @@
             }
 
             var video = document.getElementById("stitchedVideo");
+            var stWrap = document.getElementById("stitchedVideoWrapper");
+            if (stWrap) stWrap.style.display = "block";
             if (video && rawStitched) {
-                var videoUrl = rawStitched + "?t=" + new Date().getTime();
+                var sepV = rawStitched.indexOf("?") >= 0 ? "&" : "?";
+                var videoUrl = rawStitched + sepV + "t=" + new Date().getTime();
                 video.src = videoUrl;
                 video.load();
             }
@@ -1265,6 +1353,15 @@
             if (grid && details.shots) {
                 grid.innerHTML = "";
                 details.shots.forEach(function(shot) {
+                    var liveMeta = (window.liveShotsMap && window.liveShotsMap[shot.shot_index]) ? window.liveShotsMap[shot.shot_index] : {};
+                    var mergedShot = Object.assign({}, liveMeta, shot, {
+                        stage: "COMPLETED",
+                        stage_step: 4,
+                        screenwriting: liveMeta.screenwriting || shot.screenwriting || stripControlString(shot.prompt || ""),
+                        rater_feedback: liveMeta.rater_feedback || shot.rater_feedback || "",
+                        attempts_history: liveMeta.attempts_history || shot.attempts_history || []
+                    });
+                    if (window.liveShotsMap) window.liveShotsMap[shot.shot_index] = mergedShot;
                     var shotVideo = shot.video_url || shot.video_path || ("/output/shot_" + shot.shot_index + ".mp4");
                     if (shotVideo && !shotVideo.startsWith("/") && !shotVideo.startsWith("http")) {
                         shotVideo = "/" + shotVideo;
@@ -1275,7 +1372,7 @@
                     }
                     var sep = shotVideo.indexOf("?") >= 0 ? "&" : "?";
                     var fsep = shotFrame.indexOf("?") >= 0 ? "&" : "?";
-                    grid.appendChild(window.buildShotCardElement(shot, shotVideo + sep + "t=" + new Date().getTime(), shotFrame + fsep + "t=" + new Date().getTime()));
+                    grid.appendChild(window.buildShotCardElement(mergedShot, shotVideo + sep + "t=" + new Date().getTime(), shotFrame + fsep + "t=" + new Date().getTime()));
                 });
             }
 
@@ -1354,6 +1451,7 @@
 
                             if (data.agent && data.action) {
                                 appendLog(data.agent, data.action, data.details);
+                                window.applyLiveShotEvent(data.action, data.details);
                             }
 
                             if ((data.action === "PIPELINE_COMPLETE" || data.action === "COMPLETE_PIPELINE") && data.details) {
@@ -1451,6 +1549,13 @@
             }
             if (spinner) spinner.style.display = "block";
             if (resultCard) resultCard.style.display = "none";
+            var spBox = document.getElementById("liveScreenplayBox");
+            if (spBox) spBox.style.display = "none";
+            var stWrap = document.getElementById("stitchedVideoWrapper");
+            if (stWrap) stWrap.style.display = "none";
+            var mCard = document.getElementById("masterAuditCard");
+            if (mCard) mCard.style.display = "none";
+            window.liveShotsMap = {};
             window.currentRunLogs = [];
             if (trajectoryFeed) trajectoryFeed.innerHTML = "";
             setStep(1);
@@ -1624,6 +1729,8 @@
                 if (title) title.innerText = "🎬 Pinned Showcase: " + run.original_intent;
 
                 var mainVideoUrl = formatMediaUrl(run.stitched_video_url, run.stitched_video_path, "output_stitched.mp4");
+                var stWrap = document.getElementById("stitchedVideoWrapper");
+                if (stWrap) stWrap.style.display = "block";
                 var video = document.getElementById("stitchedVideo");
                 if (video && mainVideoUrl) {
                     video.src = mainVideoUrl;
@@ -1633,28 +1740,38 @@
                 var downloadBtn = document.getElementById("downloadBtn");
                 if (downloadBtn && mainVideoUrl) downloadBtn.href = mainVideoUrl;
 
+                // Hydrate liveShotsMap from trajectory_logs first so screenplay/rater comments appear on cards
+                window.liveShotsMap = {};
+                var feed = document.getElementById("trajectoryFeed");
+                if (feed && run.trajectory_logs && run.trajectory_logs.length > 0) {
+                    feed.innerHTML = "";
+                    run.trajectory_logs.forEach(function(log) {
+                        appendLog(log.agent, log.action, log.details);
+                        window.applyLiveShotEvent(log.action, log.details, true);
+                    });
+                }
+
                 var grid = document.getElementById("shotsGrid");
                 if (grid && run.shots) {
                     grid.innerHTML = "";
                     run.shots.forEach(function(shot) {
+                        var liveMeta = (window.liveShotsMap && window.liveShotsMap[shot.shot_index]) ? window.liveShotsMap[shot.shot_index] : {};
+                        var mergedShot = Object.assign({}, liveMeta, shot, {
+                            stage: "COMPLETED",
+                            stage_step: 4,
+                            screenwriting: liveMeta.screenwriting || shot.screenwriting || stripControlString(shot.prompt || ""),
+                            rater_feedback: liveMeta.rater_feedback || shot.rater_feedback || "",
+                            attempts_history: liveMeta.attempts_history || shot.attempts_history || []
+                        });
                         var clipUrl = formatMediaUrl(shot.gcs_video_url, shot.video_url, "shot_" + shot.shot_index + ".mp4");
                         var frameUrl = formatMediaUrl(shot.gcs_frame_url, shot.frame_url, "shot_" + shot.shot_index + "_last_frame.png");
-                        grid.appendChild(window.buildShotCardElement(shot, clipUrl, frameUrl));
+                        grid.appendChild(window.buildShotCardElement(mergedShot, clipUrl, frameUrl));
                     });
                 }
                 window.renderMasterAuditCard(run.master_quality_report);
                 window.currentActiveRunData = run;
                 var resultCard = document.getElementById("resultCard");
                 if (resultCard) resultCard.style.display = "block";
-
-                // Replay trajectory logs if present
-                var feed = document.getElementById("trajectoryFeed");
-                if (feed && run.trajectory_logs && run.trajectory_logs.length > 0) {
-                    feed.innerHTML = "";
-                    run.trajectory_logs.forEach(function(log) {
-                        appendLog(log.agent, log.action, log.details);
-                    });
-                }
 
                 window.toggleShowcaseDrawer(false);
             } catch (err) {
@@ -1685,11 +1802,142 @@
             card.style.display = "block";
         };
 
+        window.liveShotsMap = {};
+
+        window.renderLiveShotsGrid = function() {
+            var grid = document.getElementById("shotsGrid");
+            var resultCard = document.getElementById("resultCard");
+            var title = document.getElementById("stitchedTitle");
+            if (!grid) return;
+            var keys = Object.keys(window.liveShotsMap).map(Number).sort(function(a, b) { return a - b; });
+            if (!keys.length) return;
+            if (resultCard) resultCard.style.display = "block";
+            if (title && (!document.getElementById("stitchedVideoWrapper") || document.getElementById("stitchedVideoWrapper").style.display === "none")) {
+                title.innerText = "🎬 Live Multi-Shot Production (" + keys.length + " Shots)";
+            }
+            grid.innerHTML = "";
+            keys.forEach(function(k) {
+                var s = window.liveShotsMap[k];
+                grid.appendChild(window.buildShotCardElement(s, s.video_url || "", s.frame_url || ""));
+            });
+        };
+
+        window.applyLiveShotEvent = function(action, details, suppressRender) {
+            if (!details || typeof details !== "object") return;
+            if (action === "EXPAND_SCRIPT" && details.screenplay) {
+                var spBox = document.getElementById("liveScreenplayBox");
+                var spText = document.getElementById("liveScreenplayText");
+                var resultCard = document.getElementById("resultCard");
+                if (spText) spText.innerText = details.screenplay;
+                if (spBox) spBox.style.display = "block";
+                if (resultCard) resultCard.style.display = "block";
+                return;
+            }
+            if (action === "GENERATE_STORYBOARD" && Array.isArray(details.scenes)) {
+                details.scenes.forEach(function(sc, idx) {
+                    var k = Number(sc.scene_number || (idx + 1));
+                    window.liveShotsMap[k] = Object.assign({
+                        shot_index: k,
+                        stage: "STORYBOARDED",
+                        stage_step: 1,
+                        attempt: 0,
+                        attempts_history: [],
+                        detected_genmedia_issues: []
+                    }, window.liveShotsMap[k] || {}, {
+                        shot_index: k,
+                        screenwriting: (sc.camera_angle ? "[" + sc.camera_angle + "] " : "") + (sc.description || ""),
+                        camera_angle: sc.camera_angle || "medium",
+                        spoken_dialogue: sc.spoken_dialogue || null,
+                        evaluation_criteria: sc.evaluation_criteria || "",
+                        mode_override: sc.mode_override || null,
+                        prompt: (sc.camera_angle ? sc.camera_angle + " shot: " : "") + (sc.description || "")
+                    });
+                });
+                if (!suppressRender) window.renderLiveShotsGrid();
+                return;
+            }
+            var idx = Number(details.shot_index || 0);
+            if (!idx) return;
+            if (!window.liveShotsMap[idx]) {
+                window.liveShotsMap[idx] = {
+                    shot_index: idx,
+                    stage: "QUEUED",
+                    stage_step: 1,
+                    attempt: 0,
+                    attempts_history: [],
+                    detected_genmedia_issues: []
+                };
+            }
+            var s = window.liveShotsMap[idx];
+            if (action === "REGENERATE_SHOT_START") {
+                s.stage = "EDITING (Goal)";
+                s.stage_step = 2;
+                if (details.goal) s.edit_goal = details.goal;
+            } else if (action === "OPTIMIZE_PROMPT") {
+                s.stage = "PROMPT OPTIMIZED (Attempt " + (details.attempt || 1) + ")";
+                s.stage_step = 2;
+                s.attempt = details.attempt || 1;
+                if (details.optimized_prompt) s.prompt = details.optimized_prompt;
+                if (!s.screenwriting && details.raw_prompt) s.screenwriting = details.raw_prompt;
+            } else if (action === "AUDIT_PROMPT") {
+                s.stage = "AUDITING PROMPT";
+                s.stage_step = 2;
+            } else if (action === "SYNTHESIZE_TTS") {
+                s.stage = "TTS READY (" + (details.voice_name || "TTS") + ")";
+                s.stage_step = 2;
+            } else if (action === "RENDER_CLIP") {
+                s.stage = "RENDERING " + (details.resolution || "720p") + (details.draft_mode ? " DRAFT" : "");
+                s.stage_step = 3;
+                if (details.prompt) s.prompt = details.prompt;
+            } else if (action === "VERIFY_R2V_SCENE_OPENING" || action === "VERIFY_SEAM_CONTINUITY") {
+                s.stage = "SEAM CHECK";
+                s.stage_step = 3;
+            } else if (action === "EVALUATE_QUALITY") {
+                var scVal = typeof details.score === "number" ? details.score : null;
+                s.quality_score = scVal;
+                s.verdict = details.verdict || (scVal !== null && scVal >= 0.8 ? "PASSED" : "RETRY");
+                s.rater_feedback = details.feedback || "";
+                s.detected_genmedia_issues = Array.isArray(details.detected_genmedia_issues) ? details.detected_genmedia_issues : [];
+                s.transcript_wer = details.transcript_wer;
+                if (details.video_path) {
+                    var sep = details.video_path.indexOf("?") >= 0 ? "&" : "?";
+                    s.video_url = details.video_path + sep + "t=" + new Date().getTime();
+                }
+                s.attempts_history = s.attempts_history || [];
+                s.attempts_history.push({
+                    attempt: details.attempt || (s.attempts_history.length + 1),
+                    score: scVal,
+                    verdict: s.verdict,
+                    feedback: s.rater_feedback
+                });
+                s.stage = (scVal !== null && scVal >= 0.8) ? "RATED PASS" : ("RATED " + (scVal !== null ? scVal.toFixed(2) : "") + " (Attempt " + (details.attempt || 1) + ")");
+                s.stage_step = 4;
+            } else if (action === "UPSCALE_SHOT") {
+                s.stage = "UPSCALED " + (details.target_resolution || "720p");
+                s.stage_step = 4;
+                if (details.video_path) {
+                    var sepU = details.video_path.indexOf("?") >= 0 ? "&" : "?";
+                    s.video_url = details.video_path + sepU + "t=" + new Date().getTime();
+                }
+            } else if (action === "EXTRACT_TERMINAL_FRAME") {
+                if (details.frame_file) {
+                    var sepF = details.frame_file.indexOf("?") >= 0 ? "&" : "?";
+                    s.frame_url = details.frame_file + sepF + "t=" + new Date().getTime();
+                }
+            }
+            if (!suppressRender) window.renderLiveShotsGrid();
+        };
+
         window.buildShotCardElement = function(shot, clipUrl, frameUrl) {
             var card = document.createElement("div");
             card.className = "shot-card";
+            var step = Number(shot.stage_step || (clipUrl ? 4 : 1));
+            var stageLabel = shot.stage || (clipUrl ? "COMPLETED" : "QUEUED");
+            var pillClass = (stageLabel === "COMPLETED" || stageLabel.indexOf("PASS") >= 0 || stageLabel.indexOf("UPSCALED") >= 0)
+                ? "done"
+                : (stageLabel.indexOf("RENDERING") >= 0 || stageLabel.indexOf("OPTIMIZ") >= 0 || stageLabel.indexOf("EDITING") >= 0 ? "active" : "");
             var scoreBadge = (typeof shot.quality_score === "number")
-                ? '<span class="badge ' + (shot.quality_score >= 0.8 ? 'badge-success' : 'badge-info') + '" style="margin-left:6px;">Score ' + shot.quality_score.toFixed(2) + '</span>'
+                ? '<span class="badge ' + (shot.quality_score >= 0.8 ? 'badge-success' : 'badge-info') + '" style="margin-left:4px;">Score ' + shot.quality_score.toFixed(2) + '</span>'
                 : '';
             var werBadge = (typeof shot.transcript_wer === "number")
                 ? '<span class="badge badge-info" style="margin-left:4px;">WER ' + (shot.transcript_wer * 100).toFixed(0) + '%</span>'
@@ -1701,26 +1949,70 @@
                 }).join("") + '</div>';
             }
             var goalHtml = shot.edit_goal
-                ? '<p style="color:#38bdf8;font-size:12px;"><strong>🎯 Last Edit Goal:</strong> ' + escapeHtml(shot.edit_goal) + '</p>'
+                ? '<p style="color:#38bdf8;font-size:12px;"><strong>🎯 Edit Goal:</strong> ' + escapeHtml(shot.edit_goal) + '</p>'
                 : '';
+            var screenwritingText = shot.screenwriting || stripControlString(shot.prompt || "");
             var dialogueHtml = shot.spoken_dialogue
-                ? '<p style="color:#d8b4fe;font-size:12px;"><strong>🎙️ Dialogue:</strong> "' + escapeHtml(shot.spoken_dialogue) + '"</p>'
+                ? '<p style="color:#d8b4fe;font-size:12px;margin:4px 0;"><strong>🎙️ Dialogue:</strong> "' + escapeHtml(shot.spoken_dialogue) + '"</p>'
+                : '';
+            var modeTag = shot.mode_override
+                ? '<span class="badge badge-info" style="margin-left:4px;">' + escapeHtml(shot.mode_override) + '</span>'
                 : '';
 
+            var miniStepsHtml =
+                '<div class="shot-mini-steps">' +
+                '<div class="shot-mini-step ' + (step >= 1 ? (step > 1 ? 'done' : 'active') : '') + '">1. Script</div>' +
+                '<div class="shot-mini-step ' + (step >= 2 ? (step > 2 ? 'done' : 'active') : '') + '">2. Prompt</div>' +
+                '<div class="shot-mini-step ' + (step >= 3 ? (step > 3 ? 'done' : 'active') : '') + '">3. Render</div>' +
+                '<div class="shot-mini-step ' + (step >= 4 ? 'done' : '') + '">4. Rater</div>' +
+                '</div>';
+
+            var promptFoldHtml =
+                '<details class="shot-fold">' +
+                '<summary>📜 Full Prompt & Criteria (folded)</summary>' +
+                '<div style="margin-top:6px;color:#cbd5e1;"><strong>Prompt:</strong> ' + escapeHtml(stripControlString(shot.prompt || "")) + '</div>' +
+                '<div style="margin-top:4px;color:#f472b6;"><strong>Criteria:</strong> ' + escapeHtml(shot.evaluation_criteria || 'Visual coherence & character lock') + '</div>' +
+                '</details>';
+
+            var videoHtml = clipUrl
+                ? '<video controls preload="metadata" src="' + clipUrl + '"></video>'
+                : '<div style="background:#020617;border:1px dashed #334155;border-radius:8px;padding:24px 12px;text-align:center;color:#94a3b8;font-size:12px;margin:8px 0;">⏳ ' + escapeHtml(stageLabel) + ' — video will appear here once rendered</div>';
+
+            var raterHtml = "";
+            if (shot.rater_feedback || (Array.isArray(shot.attempts_history) && shot.attempts_history.length > 0)) {
+                var historyItems = (shot.attempts_history || []).map(function(h) {
+                    var hs = typeof h.score === "number" ? h.score.toFixed(2) : "N/A";
+                    return '<div style="margin-top:4px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.08);"><strong>Attempt #' + h.attempt + '</strong> (' + hs + ' · ' + escapeHtml(h.verdict || "") + '): ' + escapeHtml(h.feedback || "") + '</div>';
+                }).join("");
+                raterHtml =
+                    '<div class="rater-comment-box">' +
+                    '<strong style="color:#f472b6;">🧠 Auto-Rater Comments:</strong> ' +
+                    (historyItems ? historyItems : '<span>' + escapeHtml(shot.rater_feedback || "") + '</span>') +
+                    '</div>';
+            }
+
+            var frameHtml = frameUrl
+                ? '<details class="shot-fold" style="margin-top:8px;"><summary>🖼️ Terminal Frame (I2V / Seam)</summary><img class="frame-img" style="margin-top:6px;" src="' + frameUrl + '" alt="Shot ' + shot.shot_index + ' Last Frame"></details>'
+                : '';
+
+            var actionsHtml = clipUrl
+                ? '<span style="display:inline-flex;gap:6px;">' +
+                  '<button type="button" class="btn-secondary" onclick="window.openShotEditModal(' + shot.shot_index + ')" style="font-size:11px;padding:4px 9px;border-color:#38bdf8;color:#7dd3fc;">✏️ Edit</button>' +
+                  '<a href="' + clipUrl + '" download class="btn-secondary" style="font-size:11px;text-decoration:none;padding:4px 8px;">💾 MP4</a>' +
+                  '</span>'
+                : '<span class="shot-status-pill ' + pillClass + '">' + escapeHtml(stageLabel) + '</span>';
+
             card.innerHTML =
-                '<h4 style="flex-wrap:wrap;gap:6px;"><span>Shot #' + shot.shot_index + scoreBadge + werBadge + '</span>' +
-                '<span style="display:inline-flex;gap:6px;">' +
-                '<button type="button" class="btn-secondary" onclick="window.openShotEditModal(' + shot.shot_index + ')" style="font-size:11px;padding:4px 9px;border-color:#38bdf8;color:#7dd3fc;">✏️ Edit / Regenerate</button>' +
-                '<a href="' + clipUrl + '" download class="btn-secondary" style="font-size:11px;text-decoration:none;padding:4px 8px;">💾 MP4</a>' +
-                '</span></h4>' +
+                '<h4 style="flex-wrap:wrap;gap:6px;"><span>Shot #' + shot.shot_index + modeTag + scoreBadge + werBadge + '</span>' + actionsHtml + '</h4>' +
+                miniStepsHtml +
                 defectsHtml +
                 goalHtml +
-                '<p><strong>Prompt:</strong> ' + escapeHtml(stripControlString(shot.prompt)) + '</p>' +
+                '<p style="font-size:12px;color:#e2e8f0;margin:4px 0;"><strong>🎬 Screenwriting:</strong> ' + escapeHtml(screenwritingText) + '</p>' +
                 dialogueHtml +
-                '<p style="color: #f472b6; font-size: 12px;"><strong>Orchestrator Criteria:</strong> ' + escapeHtml(shot.evaluation_criteria || 'Visual coherence & character lock') + '</p>' +
-                '<video controls preload="metadata" src="' + clipUrl + '"></video>' +
-                '<p style="margin-top: 10px; color: #38bdf8;"><strong>OpenCV Last Frame:</strong></p>' +
-                '<img class="frame-img" src="' + frameUrl + '" alt="Shot ' + shot.shot_index + ' Last Frame">';
+                promptFoldHtml +
+                videoHtml +
+                raterHtml +
+                frameHtml;
             return card;
         };
 
@@ -1929,10 +2221,15 @@
                         if (sessionData.trajectory_logs && sessionData.trajectory_logs.length > 0) {
                             var feed = document.getElementById("trajectoryFeed");
                             if (feed) feed.innerHTML = "";
+                            window.liveShotsMap = {};
                             sessionData.trajectory_logs.forEach(function(item) {
                                 if (item.step) setStep(item.step);
-                                if (item.agent && item.action) appendLog(item.agent, item.action, item.details);
+                                if (item.agent && item.action) {
+                                    appendLog(item.agent, item.action, item.details);
+                                    window.applyLiveShotEvent(item.action, item.details, true);
+                                }
                             });
+                            window.renderLiveShotsGrid();
                         }
 
                         if (sessionData.status === "running") {
