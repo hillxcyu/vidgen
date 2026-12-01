@@ -37,7 +37,7 @@ from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
 from app.app_utils.reasoning_engine_adapter import attach_reasoning_engine_routes
 from app.config import Config, get_genai_client
-from app.state import PipelineState, VideoShot, StoryboardEntry
+from app.state import PipelineState, VideoShot, StoryboardEntry, EditDecisionItem
 from app.tools.video_parser import (
     extract_first_frame,
     extract_last_frame,
@@ -48,7 +48,7 @@ from app.tools.video_parser import (
     decode_valid_image_b64,
 )
 from app.tools.omni_client import generate_omni_clip, build_omni_control_string
-from app.tools.stitcher import stitch_videos
+from app.tools.stitcher import stitch_videos, stitch_videos_with_edl, _video_stream_duration
 from app.tools.gcs_storage import (
     save_run,
     get_saved_runs,
@@ -67,6 +67,12 @@ from app.agents.pipeline import (
     split_voice_transcript_across_shots,
     run_pipeline_async,
     regenerate_single_shot_async,
+    extend_single_shot_async,
+)
+from app.agents.editor import (
+    build_default_edl,
+    run_editor_agent_async,
+    run_director_final_review_async,
 )
 
 load_dotenv()
@@ -140,7 +146,7 @@ async def get_or_restore_adk_session(session_id: str) -> Optional[Session]:
 class GenerateRequest(BaseModel):
     prompt: str
     num_shots: Optional[int] = 3
-    mode: Optional[str] = "i2v_chaining"
+    mode: Optional[str] = "auto"
     aspect_ratio: Optional[str] = "16:9"
     resolution: Optional[str] = "720p"
     draft_mode: Optional[bool] = False
@@ -154,6 +160,8 @@ class GenerateRequest(BaseModel):
     reference_assets_b64: Optional[List[str]] = None
     reference_audio_b64: Optional[List[str]] = None
     auto_preprocess_refs: Optional[bool] = True
+    auto_editor_cut: Optional[bool] = True
+    auto_director_review: Optional[bool] = True
     storyboard: Optional[List[Dict[str, Any]]] = None
     run_id: Optional[str] = None
     session_id: Optional[str] = None
@@ -193,6 +201,43 @@ class AgentChatRequest(BaseModel):
 class ReferencePreprocessRequest(BaseModel):
     reference_assets_b64: List[str]
     max_refs: Optional[int] = 6
+
+
+class EditorAutoRequest(BaseModel):
+    session_id: Optional[str] = None
+    run_id: Optional[str] = None
+    original_intent: Optional[str] = ""
+    shots: Optional[List[Dict[str, Any]]] = None
+    duration: Optional[int] = 10
+
+
+class EDLApplyRequest(BaseModel):
+    session_id: Optional[str] = None
+    run_id: Optional[str] = None
+    edl: List[Dict[str, Any]]
+    shots: Optional[List[Dict[str, Any]]] = None
+
+
+class DirectorReviewRequest(BaseModel):
+    session_id: Optional[str] = None
+    run_id: Optional[str] = None
+    original_intent: Optional[str] = ""
+    stitched_video: Optional[str] = None
+    shots: Optional[List[Dict[str, Any]]] = None
+    edl: Optional[List[Dict[str, Any]]] = None
+
+
+class ShotExtendRequest(BaseModel):
+    session_id: Optional[str] = None
+    run_id: Optional[str] = None
+    shot_index: int
+    extend_seconds: float = 4.0
+    goal: str = ""
+    original_intent: Optional[str] = ""
+    aspect_ratio: Optional[str] = "16:9"
+    resolution: Optional[str] = "720p"
+    shots: Optional[List[Dict[str, Any]]] = None
+    edl: Optional[List[Dict[str, Any]]] = None
 
 
 @contextlib.asynccontextmanager
@@ -403,7 +448,7 @@ async def start_pipeline_endpoint(req: GenerateRequest):
         initial_state = {
             "original_intent": req.prompt,
             "num_shots": req.num_shots or 3,
-            "mode": req.mode or "i2v_chaining",
+            "mode": req.mode or "auto",
             "aspect_ratio": req.aspect_ratio or "16:9",
             "resolution": req.resolution or "720p",
             "draft_mode": bool(req.draft_mode),
@@ -417,6 +462,8 @@ async def start_pipeline_endpoint(req: GenerateRequest):
             "reference_assets_b64": req.reference_assets_b64 or [],
             "reference_audio_b64": req.reference_audio_b64 or [],
             "auto_preprocess_refs": True if req.auto_preprocess_refs is None else bool(req.auto_preprocess_refs),
+            "auto_editor_cut": True if req.auto_editor_cut is None else bool(req.auto_editor_cut),
+            "auto_director_review": True if req.auto_director_review is None else bool(req.auto_director_review),
             "storyboard": req.storyboard or [],
             "target_run_id": req.run_id,
             "status": "running",
@@ -590,9 +637,12 @@ async def run_adk_pipeline_background(adk_session: Session):
         "EXTRACT_TERMINAL_FRAME": 8,
         "EXTRACT_VIDEO_TAIL": 8,
         "UPSCALE_SHOT": 8,
+        "EDITOR_CUT_EDL": 9,
         "STITCHING_CLIPS": 9,
         "CONCATENATE_CLIPS": 9,
         "EVALUATE_MASTER_SEAMS": 9,
+        "DIRECTOR_FINAL_REVIEW": 9,
+        "EXTEND_SHOT": 6,
     }
 
     try:
@@ -600,8 +650,8 @@ async def run_adk_pipeline_background(adk_session: Session):
         num_shots = max(1, min(10, shots or 3))
         valid_mode = (
             mode
-            if mode in ["reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts"]
-            else "i2v_chaining"
+            if mode in ["auto", "reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts"]
+            else "auto"
         )
         parsed_sb: List[StoryboardEntry] = []
         if isinstance(raw_storyboard, list) and raw_storyboard:
@@ -639,6 +689,8 @@ async def run_adk_pipeline_background(adk_session: Session):
             reference_assets_b64=reference_assets_b64,
             reference_audio_b64=reference_audio_b64,
             auto_preprocess_refs=bool(state_dict.get("auto_preprocess_refs", True)),
+            auto_editor_cut=bool(state_dict.get("auto_editor_cut", True)),
+            auto_director_review=bool(state_dict.get("auto_director_review", True)),
             storyboard=parsed_sb,
         )
 
@@ -699,6 +751,8 @@ async def run_adk_pipeline_background(adk_session: Session):
                     "spoken_dialogue": s.spoken_dialogue,
                     "evaluation_criteria": s.evaluation_criteria,
                     "mode_override": s.mode_override,
+                    "mode_rationale": s.mode_rationale,
+                    "raw_duration_sec": s.raw_duration_sec or float(duration or 10),
                     "quality_score": s.quality_score,
                     "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
                     "transcript_wer": s.transcript_wer,
@@ -712,18 +766,24 @@ async def run_adk_pipeline_background(adk_session: Session):
                 for s in pipeline_state.shots
             ]
 
+            stitched_dur = _video_stream_duration(pipeline_state.stitched_video_path) if pipeline_state.stitched_video_path else 0.0
+            final_dur_str = f"{stitched_dur:.1f}s" if stitched_dur > 0.5 else f"{len(completed_shots) * 10}s"
+            edl_serialized = [it.model_dump() for it in (pipeline_state.edl or build_default_edl(pipeline_state))]
             result_summary = {
                 "status": "completed",
                 "run_id": target_run_id,
+                "mode": valid_mode,
                 "draft_mode": draft_mode,
                 "draft_resolution": draft_resolution,
                 "resolution": resolution,
                 "stitched_video": f"/output/{stitched_filename}",
                 "stitched_video_url": f"/output/{stitched_filename}",
                 "stitched_video_path": f"/output/{stitched_filename}",
-                "final_duration": f"{len(completed_shots) * 10}s",
+                "final_duration": final_dur_str,
                 "shots": shots_data,
+                "edl": edl_serialized,
                 "master_quality_report": pipeline_state.master_quality_report,
+                "director_review_report": pipeline_state.director_review_report,
             }
             state_dict["status"] = "completed"
             state_dict["result"] = result_summary
@@ -809,8 +869,8 @@ async def run_shot_regenerate_background(adk_session: Session):
     resolution = state_dict.get("resolution") or "720p"
     aspect_ratio = state_dict.get("aspect_ratio") or "16:9"
     duration = int(state_dict.get("duration") or 10)
-    mode = state_dict.get("mode") or "i2v_chaining"
-    valid_mode = mode if mode in ["reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts"] else "i2v_chaining"
+    mode = state_dict.get("mode") or "auto"
+    valid_mode = mode if mode in ["auto", "reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts"] else "auto"
 
     action_step_map: Dict[str, int] = {
         "OPTIMIZE_PROMPT": 4,
@@ -860,7 +920,7 @@ async def run_shot_regenerate_background(adk_session: Session):
                     prompt=s_prompt,
                     spoken_dialogue=s_dialogue,
                     evaluation_criteria=sm.get("evaluation_criteria"),
-                    mode_override=s_mode_ov if s_mode_ov in ("reference", "i2v_chaining", "video_extend") else None,
+                    mode_override=s_mode_ov if s_mode_ov in ("reference", "i2v_chaining", "video_extend", "tpvg_tts") else None,
                     video_path=local_p,
                     quality_score=sm.get("quality_score"),
                     detected_genmedia_issues=list(sm.get("detected_genmedia_issues") or []),
@@ -1147,6 +1207,246 @@ async def preprocess_references_endpoint(req: ReferencePreprocessRequest):
         "input_count": len(req.reference_assets_b64),
         "output_count": len(prepared),
         "items": [p.model_dump() for p in prepared],
+    }
+
+
+def _resolve_local_media_path(raw_url_or_path: Optional[str], fallback_filename: str) -> Optional[str]:
+    """Resolves a `/output/...`, `/api/gcs/...`, or local filesystem path into a local file in OUTPUT_DIR."""
+    if raw_url_or_path:
+        clean = str(raw_url_or_path).split("?", 1)[0].strip()
+        if os.path.isabs(clean) and os.path.exists(clean):
+            return clean
+        if clean.startswith("/output/"):
+            cand = os.path.join(OUTPUT_DIR, os.path.basename(clean))
+            if os.path.exists(cand):
+                return cand
+        if clean.startswith("/api/gcs/"):
+            rest = clean[len("/api/gcs/"):]
+            if "/" in rest:
+                bucket_name, blob_path = rest.split("/", 1)
+                local_target = os.path.join(OUTPUT_DIR, fallback_filename)
+                try:
+                    sc = get_storage_client()
+                    if sc:
+                        data = sc.bucket(bucket_name).blob(blob_path).download_as_bytes()
+                        with open(local_target, "wb") as fp:
+                            fp.write(data)
+                        return local_target
+                except Exception:
+                    pass
+    cand_default = os.path.join(OUTPUT_DIR, fallback_filename)
+    if os.path.exists(cand_default):
+        return cand_default
+    return None
+
+
+def _build_state_from_request(
+    original_intent: str,
+    shots_raw: Optional[List[Dict[str, Any]]],
+    edl_raw: Optional[List[Dict[str, Any]]] = None,
+    aspect_ratio: str = "16:9",
+    resolution: str = "720p",
+    duration: int = 10,
+) -> PipelineState:
+    """Reconstructs a lightweight PipelineState from UI shot/EDL payloads."""
+    video_shots: List[VideoShot] = []
+    for idx, sh in enumerate(shots_raw or [], start=1):
+        s_idx = int(sh.get("shot_index", idx))
+        raw_v = sh.get("video_url") or sh.get("video_path")
+        local_p = _resolve_local_media_path(raw_v, f"shot_{s_idx}.mp4")
+        raw_dur = _video_stream_duration(local_p) if local_p else float(sh.get("raw_duration_sec") or duration or 10)
+        video_shots.append(
+            VideoShot(
+                shot_index=s_idx,
+                prompt=str(sh.get("prompt") or f"Shot {s_idx}"),
+                spoken_dialogue=sh.get("spoken_dialogue"),
+                evaluation_criteria=sh.get("evaluation_criteria"),
+                mode_override=sh.get("mode_override") if sh.get("mode_override") in ("reference", "i2v_chaining", "video_extend", "tpvg_tts") else None,
+                mode_rationale=sh.get("mode_rationale"),
+                video_path=local_p,
+                raw_duration_sec=round(raw_dur, 2) if raw_dur > 0.5 else float(duration or 10),
+                quality_score=sh.get("quality_score"),
+                detected_genmedia_issues=list(sh.get("detected_genmedia_issues") or []),
+                status=str(sh.get("status") or ("completed" if local_p else "pending")),
+            )
+        )
+    edl_items: List[EditDecisionItem] = []
+    for idx, e in enumerate(edl_raw or [], start=1):
+        edl_items.append(
+            EditDecisionItem(
+                shot_index=int(e.get("shot_index", idx)),
+                order=int(e.get("order", idx)),
+                trim_start_sec=float(e.get("trim_start_sec", 0.0)),
+                trim_end_sec=e.get("trim_end_sec"),
+                raw_duration_sec=float(e.get("raw_duration_sec", duration or 10.0)),
+                transition_out=e.get("transition_out") if e.get("transition_out") in ("hard_cut", "crossfade_80ms", "none") else "hard_cut",
+                action=str(e.get("action") or "KEEP"),
+                editor_note=str(e.get("editor_note") or ""),
+            )
+        )
+    return PipelineState(
+        original_intent=original_intent or "Video commercial",
+        num_shots=max(1, len(video_shots) or 1),
+        mode="auto",
+        aspect_ratio=aspect_ratio or "16:9",
+        resolution=resolution or "720p",
+        duration=duration or 10,
+        shots=video_shots,
+        edl=edl_items,
+    )
+
+
+@app.post("/api/pipeline/editor/auto")
+async def editor_auto_cut_endpoint(req: EditorAutoRequest):
+    """Runs EditorAgent AVU on rendered clips, builds an EDL (trim/swap/transitions), and stitches master."""
+    state = _build_state_from_request(
+        original_intent=req.original_intent or "",
+        shots_raw=req.shots,
+        duration=req.duration or 10,
+    )
+    if not state.shots:
+        raise HTTPException(status_code=400, detail="No rendered shots provided for EditorAgent.")
+
+    edl_items, summary = await run_editor_agent_async(state=state)
+    state.edl = edl_items
+
+    clip_map = {
+        s.shot_index: s.video_path
+        for s in state.shots
+        if s.video_path and os.path.exists(s.video_path)
+    }
+    ts_bust = int(asyncio.get_event_loop().time() * 1000)
+    stitched_url = None
+    final_dur = 0.0
+    if clip_map:
+        out_fn = f"output_stitched_edl_{ts_bust}.mp4"
+        out_path = os.path.join(OUTPUT_DIR, out_fn)
+        await asyncio.to_thread(
+            stitch_videos_with_edl,
+            clip_map,
+            [it.model_dump() for it in edl_items],
+            out_path,
+        )
+        final_dur = _video_stream_duration(out_path)
+        stitched_url = f"/output/{out_fn}?v={ts_bust}"
+
+    return {
+        "status": "ok",
+        "summary": summary,
+        "edl": [it.model_dump() for it in edl_items],
+        "stitched_video": stitched_url,
+        "final_duration": f"{final_dur:.1f}s" if final_dur > 0.5 else None,
+    }
+
+
+@app.post("/api/pipeline/edl/apply")
+async def apply_edl_endpoint(req: EDLApplyRequest):
+    """Applies a user- or agent-edited EDL (trim In/Out, reorder/swap, transitions) with 0s video-gen."""
+    if not req.edl:
+        raise HTTPException(status_code=400, detail="EDL list cannot be empty.")
+
+    state = _build_state_from_request(
+        original_intent="",
+        shots_raw=req.shots,
+        edl_raw=req.edl,
+    )
+    clip_map: Dict[int, str] = {}
+    for s in state.shots:
+        if s.video_path and os.path.exists(s.video_path):
+            clip_map[s.shot_index] = s.video_path
+    for e in req.edl:
+        s_idx = int(e["shot_index"])
+        if s_idx not in clip_map:
+            p = _resolve_local_media_path(e.get("video_url") or e.get("video_path"), f"shot_{s_idx}.mp4")
+            if p:
+                clip_map[s_idx] = p
+
+    if not clip_map:
+        raise HTTPException(status_code=404, detail="No local shot video files found to stitch.")
+
+    ts_bust = int(asyncio.get_event_loop().time() * 1000)
+    out_fn = f"output_stitched_edl_{ts_bust}.mp4"
+    out_path = os.path.join(OUTPUT_DIR, out_fn)
+    await asyncio.to_thread(stitch_videos_with_edl, clip_map, req.edl, out_path)
+    final_dur = _video_stream_duration(out_path)
+
+    return {
+        "status": "ok",
+        "edl": req.edl,
+        "stitched_video": f"/output/{out_fn}?v={ts_bust}",
+        "final_duration": f"{final_dur:.1f}s" if final_dur > 0.5 else None,
+    }
+
+
+@app.post("/api/pipeline/director/review")
+async def director_final_review_endpoint(req: DirectorReviewRequest):
+    """DirectorAgent watches the stitched master video and returns cut/remake/extend suggestions."""
+    state = _build_state_from_request(
+        original_intent=req.original_intent or "",
+        shots_raw=req.shots,
+        edl_raw=req.edl,
+    )
+    master_path = _resolve_local_media_path(req.stitched_video, "output_stitched_30s.mp4")
+    if not master_path:
+        # Try finding latest output_stitched_*.mp4 in OUTPUT_DIR
+        candidates = sorted(
+            [
+                os.path.join(OUTPUT_DIR, f)
+                for f in os.listdir(OUTPUT_DIR)
+                if f.startswith("output_stitched") and f.endswith(".mp4")
+            ],
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        master_path = candidates[0] if candidates else None
+
+    if not master_path:
+        raise HTTPException(status_code=404, detail="Stitched master video not found for Director review.")
+
+    report = await run_director_final_review_async(state=state, stitched_video_path=master_path)
+    return {
+        "status": "ok",
+        "director_review_report": report.model_dump(),
+    }
+
+
+@app.post("/api/pipeline/shot/extend")
+async def extend_shot_endpoint(req: ShotExtendRequest):
+    """Extends a single rendered shot via Omni `video_extend`, updates EDL, and re-stitches master."""
+    state = _build_state_from_request(
+        original_intent=req.original_intent or "",
+        shots_raw=req.shots,
+        edl_raw=req.edl,
+        aspect_ratio=req.aspect_ratio or "16:9",
+        resolution=req.resolution or "720p",
+    )
+    if not state.shots:
+        # Fallback: construct single shot entry from OUTPUT_DIR
+        local_p = _resolve_local_media_path(None, f"shot_{req.shot_index}.mp4")
+        if not local_p:
+            raise HTTPException(status_code=404, detail=f"Shot #{req.shot_index} not found.")
+        state.shots = [VideoShot(shot_index=req.shot_index, prompt=req.goal or f"Shot {req.shot_index}", video_path=local_p)]
+
+    updated_state = await extend_single_shot_async(
+        state=state,
+        shot_index=req.shot_index,
+        extend_seconds=req.extend_seconds,
+        goal=req.goal,
+        output_dir=OUTPUT_DIR,
+    )
+    ts_bust = int(asyncio.get_event_loop().time() * 1000)
+    stitched_fn = os.path.basename(updated_state.stitched_video_path) if updated_state.stitched_video_path else None
+    final_dur = _video_stream_duration(updated_state.stitched_video_path) if updated_state.stitched_video_path else 0.0
+    target_shot = next((s for s in updated_state.shots if s.shot_index == req.shot_index), None)
+
+    return {
+        "status": "ok",
+        "shot_index": req.shot_index,
+        "new_duration_sec": target_shot.raw_duration_sec if target_shot else None,
+        "shot_video": f"/output/shot_{req.shot_index}.mp4?v={ts_bust}",
+        "edl": [it.model_dump() for it in updated_state.edl],
+        "stitched_video": f"/output/{stitched_fn}?v={ts_bust}" if stitched_fn else None,
+        "final_duration": f"{final_dur:.1f}s" if final_dur > 0.5 else None,
     }
 
 

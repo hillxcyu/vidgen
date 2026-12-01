@@ -47,17 +47,17 @@ def test_ui_exposes_new_studio_controls(client):
     assert response.status_code == 200
     html = response.text
     for elem_id in (
-        "mode-tpvg",
+        "landingView",
+        "studioView",
         "draftModeCheckbox",
         "ttsVoiceSelect",
-        "storyboardEditorDetails",
-        "masterAuditCard",
         "shotEditModal",
-        "agentChatDrawer",
-        "liveScreenplayBox",
-        "applyLiveShotEvent",
-        "shot-mini-steps",
-        "rater-comment-box",
+        "agentChatFeed",
+        "directorReviewFeed",
+        "timelineTrack",
+        "clipInspector",
+        "shotCardsGrid",
+        "rpanel-assets",
         "autoPreprocessRefsCheckbox",
         "prepRefsBtn",
     ):

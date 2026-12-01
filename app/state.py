@@ -2,14 +2,49 @@ from typing import List, Optional, Literal, Dict, Any
 from pydantic import BaseModel, Field
 
 
+class EditDecisionItem(BaseModel):
+    shot_index: int
+    order: int
+    trim_start_sec: float = 0.0
+    trim_end_sec: Optional[float] = None
+    raw_duration_sec: float = 10.0
+    transition_out: Literal["hard_cut", "crossfade_80ms", "none"] = "hard_cut"
+    action: str = "KEEP"
+    editor_note: str = ""
+
+
+class DirectorReviewSuggestion(BaseModel):
+    suggestion_id: str
+    action_type: Literal["editor_cut", "remake_segment", "extend_shot"]
+    shot_index: int
+    timecode: str = ""
+    title: str = ""
+    reason: str = ""
+    trim_start_sec: Optional[float] = None
+    trim_end_sec: Optional[float] = None
+    swap_with_shot_index: Optional[int] = None
+    suggested_goal: Optional[str] = None
+    extend_seconds: float = 4.0
+    applied: bool = False
+
+
+class DirectorReviewReport(BaseModel):
+    verdict: Literal["APPROVED", "NEEDS_POLISH"] = "APPROVED"
+    overall_score: float = 0.9
+    summary: str = ""
+    suggestions: List[DirectorReviewSuggestion] = Field(default_factory=list)
+
+
 class VideoShot(BaseModel):
     shot_index: int
     prompt: str
     spoken_dialogue: Optional[str] = None
     evaluation_criteria: Optional[str] = None
-    mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend"]] = None
+    mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend", "tpvg_tts"]] = None
+    mode_rationale: Optional[str] = None
     video_path: Optional[str] = None
     draft_video_path: Optional[str] = None
+    raw_duration_sec: Optional[float] = None
     extracted_last_frame_b64: Optional[str] = None
     quality_score: Optional[float] = None
     detected_genmedia_issues: List[str] = Field(default_factory=list)
@@ -24,14 +59,15 @@ class StoryboardEntry(BaseModel):
     camera_angle: str = "medium"
     spoken_dialogue: Optional[str] = None
     evaluation_criteria: Optional[str] = None
-    mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend"]] = None
+    mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend", "tpvg_tts"]] = None
+    mode_rationale: Optional[str] = None
     visual_elements: List[str] = Field(default_factory=list)
 
 
 class PipelineState(BaseModel):
     original_intent: str
     num_shots: int = Field(default=3, ge=1, le=10)
-    mode: Literal["reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts"] = "i2v_chaining"
+    mode: Literal["auto", "reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts"] = "auto"
     aspect_ratio: str = "16:9"
     resolution: str = "720p"
     draft_mode: bool = False
@@ -45,13 +81,17 @@ class PipelineState(BaseModel):
     reference_assets_b64: List[str] = Field(default_factory=list)
     reference_audio_b64: List[str] = Field(default_factory=list)
     auto_preprocess_refs: bool = True
+    auto_editor_cut: bool = True
+    auto_director_review: bool = True
     preprocessed_reference_metadata: List[Dict[str, Any]] = Field(default_factory=list)
     screenplay_draft: Optional[str] = None
     storyboard: List[StoryboardEntry] = Field(default_factory=list)
     shots: List[VideoShot] = Field(default_factory=list)
+    edl: List[EditDecisionItem] = Field(default_factory=list)
     stitched_video_path: Optional[str] = None
     quality_rating: Optional[float] = None
     master_quality_report: Optional[Dict[str, Any]] = None
+    director_review_report: Optional[Dict[str, Any]] = None
     attempt_counter: int = 0
     trajectory_logs: List[Dict[str, Any]] = Field(default_factory=list)
 

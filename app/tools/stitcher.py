@@ -1,7 +1,7 @@
 import os
 import subprocess
 import tempfile
-from typing import List
+from typing import Any, Dict, List
 import cv2
 
 
@@ -218,4 +218,164 @@ def stitch_videos(
         if os.path.exists(manifest_path):
             os.remove(manifest_path)
 
+    return abs_out
+
+
+def stitch_videos_with_edl(
+    clip_map: Dict[int, str],
+    edl_items: List[Dict[str, Any]],
+    output_path: str,
+) -> str:
+    """Stitches clips according to an Edit Decision List (trim In/Out, reorder/swap, per-seam transition).
+
+    Args:
+        clip_map: Mapping of 1-based `shot_index` -> local MP4 file path.
+        edl_items: Ordered list of EDL dicts (`shot_index`, `order`, `trim_start_sec`,
+            `trim_end_sec`, `transition_out`).
+        output_path: Target MP4 output path.
+
+    Returns:
+        Absolute path to the rendered master MP4.
+    """
+    if not edl_items:
+        raise ValueError("edl_items cannot be empty")
+
+    sorted_items = sorted(edl_items, key=lambda x: int(x.get("order", 0)))
+    resolved: List[Dict[str, Any]] = []
+    for item in sorted_items:
+        s_idx = int(item["shot_index"])
+        path = clip_map.get(s_idx)
+        if not path or not os.path.exists(path):
+            raise FileNotFoundError(f"EDL shot #{s_idx} video not found: {path}")
+        raw_dur = max(0.5, _video_stream_duration(path))
+        t_start = max(0.0, float(item.get("trim_start_sec") or 0.0))
+        t_end_raw = item.get("trim_end_sec")
+        t_end = raw_dur if t_end_raw is None else min(raw_dur, float(t_end_raw))
+        if t_end <= t_start + 0.25:
+            t_start = 0.0
+            t_end = raw_dur
+        trans = str(item.get("transition_out") or "hard_cut").strip().lower()
+        resolved.append({
+            "shot_index": s_idx,
+            "path": os.path.abspath(path),
+            "trim_start": round(t_start, 3),
+            "trim_end": round(t_end, 3),
+            "kept_dur": max(0.25, round(t_end - t_start, 3)),
+            "transition_out": trans,
+        })
+
+    abs_out = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(abs_out), exist_ok=True)
+
+    # Probe target dimensions from first resolved clip
+    cap = cv2.VideoCapture(resolved[0]["path"])
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
+    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+    cap.release()
+    w = max(2, w - (w % 2))
+    h = max(2, h - (h % 2))
+    fps_int = max(1, int(round(fps)))
+
+    n = len(resolved)
+    has_audio_flags = [_has_audio_stream(r["path"]) for r in resolved]
+    any_have_audio = any(has_audio_flags)
+
+    cmd = ["ffmpeg", "-y"]
+    for r in resolved:
+        cmd.extend(["-i", r["path"]])
+
+    filter_parts: List[str] = []
+    for idx, r in enumerate(resolved):
+        t0 = r["trim_start"]
+        t1 = r["trim_end"]
+        d_kept = r["kept_dur"]
+        filter_parts.append(
+            f"[{idx}:v:0]trim=start={t0:.4f}:end={t1:.4f},setpts=PTS-STARTPTS,"
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,"
+            f"fps={fps_int},settb=1/{fps_int},format=yuv420p,setsar=1[v{idx}]"
+        )
+        if any_have_audio:
+            if has_audio_flags[idx]:
+                filter_parts.append(
+                    f"[{idx}:a:0]atrim=start={t0:.4f}:end={t1:.4f},asetpts=PTS-STARTPTS,"
+                    f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                    f"apad=whole_dur={d_kept:.4f},atrim=0:{d_kept:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                )
+            else:
+                filter_parts.append(
+                    f"anullsrc=r=48000:cl=stereo,atrim=0:{d_kept:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                )
+
+    if n == 1:
+        filter_parts.append("[v0]copy[outv]")
+        if any_have_audio:
+            filter_parts.append("[a0]acopy[outa]")
+    else:
+        any_xfade = any(
+            r["transition_out"] == "crossfade_80ms" and r["kept_dur"] >= 0.5
+            for r in resolved[:-1]
+        )
+        if any_xfade:
+            prev_v = "[v0]"
+            cum_dur = resolved[0]["kept_dur"]
+            for idx in range(1, n):
+                prev_trans = resolved[idx - 1]["transition_out"]
+                xf_dur = 0.08 if (prev_trans == "crossfade_80ms" and resolved[idx]["kept_dur"] >= 0.5) else 0.001
+                offset = max(0.0, cum_dur - xf_dur)
+                is_last = idx == n - 1
+                out_v = "[outv]" if is_last else f"[vx{idx}]"
+                cfr_suffix = "" if is_last else f",fps={fps_int},settb=1/{fps_int}"
+                filter_parts.append(
+                    f"{prev_v}[v{idx}]xfade=transition=fade:duration={xf_dur:.4f}:offset={offset:.4f}{cfr_suffix}{out_v}"
+                )
+                cum_dur = offset + resolved[idx]["kept_dur"]
+                prev_v = out_v
+
+            if any_have_audio:
+                prev_a = "[a0]"
+                for idx in range(1, n):
+                    prev_trans = resolved[idx - 1]["transition_out"]
+                    xf_dur = 0.08 if prev_trans == "crossfade_80ms" else 0.001
+                    out_a = "[outa]" if idx == n - 1 else f"[ax{idx}]"
+                    filter_parts.append(
+                        f"{prev_a}[a{idx}]acrossfade=d={xf_dur:.4f}:c1=qsin:c2=qsin{out_a}"
+                    )
+                    prev_a = out_a
+        else:
+            if any_have_audio:
+                concat_inputs = "".join(f"[v{i}][a{i}]" for i in range(n))
+                filter_parts.append(f"{concat_inputs}concat=n={n}:v=1:a=1[outv][outa]")
+            else:
+                concat_inputs = "".join(f"[v{i}]" for i in range(n))
+                filter_parts.append(f"{concat_inputs}concat=n={n}:v=1:a=0[outv]")
+
+    filter_complex = ";".join(filter_parts)
+    if any_have_audio:
+        cmd.extend([
+            "-filter_complex", filter_complex,
+            "-map", "[outv]", "-map", "[outa]",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "18",
+            "-video_track_timescale", "90000",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-movflags", "+faststart",
+            abs_out,
+        ])
+    else:
+        cmd.extend([
+            "-filter_complex", filter_complex,
+            "-map", "[outv]",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "18",
+            "-video_track_timescale", "90000",
+            "-movflags", "+faststart",
+            abs_out,
+        ])
+
+    try:
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    except subprocess.CalledProcessError as err:
+        raise RuntimeError(
+            f"FFMPEG EDL stitching failed: {err.stderr.decode('utf-8', errors='ignore')}"
+        ) from err
     return abs_out

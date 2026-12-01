@@ -35,9 +35,14 @@ from app.tools.omni_client import (
     upscale_omni_clip,
     validate_upscale_transition,
 )
-from app.tools.stitcher import stitch_videos
+from app.tools.stitcher import stitch_videos, stitch_videos_with_edl, _video_stream_duration
 from app.tools.tts_client import split_wav_reference_chunks, synthesize_tts_wav
 from app.tools.reference_prep import preprocess_reference_assets_async
+from app.agents.editor import (
+    build_default_edl,
+    run_editor_agent_async,
+    run_director_final_review_async,
+)
 
 
 GENMEDIA_DEFECT_TAXONOMY: Dict[str, Dict[str, str]] = {
@@ -1181,10 +1186,14 @@ async def run_pre_production_async(
             if state.mode == "video_extend" else ""
         )
         hybrid_mode_ctx = (
-            "\nHYBRID MULTI-MODE CHOREOGRAPHY RULE (hybrid mode): Combine continuity methods per scene! "
-            "Set 'mode_override' to 'reference' on Scene 1 and on any hard-cut location jump (to re-lock #FFFFFF SKU/character fidelity), "
-            "'video_extend' when extending an unbroken single-take camera movement within the same space, or 'i2v_chaining' for pose-locked cuts."
-            if state.mode == "hybrid" else ""
+            "\nAUTO-DIRECTOR PER-SHOT MODE CHOREOGRAPHY RULE: You have full freedom to select the best generation mode PER SHOT and switch freely between shots! "
+            "Set 'mode_override' for every scene to one of:\n"
+            "- 'tpvg_tts': On-camera spoken spokesperson shot with reference anchor + synchronized Gemini 3.8 TTS lip-sync.\n"
+            "- 'reference': Hero establisher, product macro, or hard-cut location jump that locks #FFFFFF subject/SKU fidelity.\n"
+            "- 'video_extend': Continuous unbroken single-take camera extension from the previous shot's final 5s motion & environment.\n"
+            "- 'i2v_chaining': Pose-locked first-frame Image-to-Video transition from the previous shot's ending frame.\n"
+            "Also provide a concise 'mode_rationale' explaining why you picked that mode for the shot."
+            if state.mode in ("auto", "hybrid") else ""
         )
         r2v_anchor_ctx = (
             "\nREFERENCE-TO-VIDEO SCENE-1 RULE: A studio-white subject/product reference image is provided. Scene 1 (and all scenes) MUST open immediately on Frame 0 inside a rich physical environment—NEVER describe, open on, or transition/dissolve out of a white studio backdrop."
@@ -1224,8 +1233,8 @@ async def run_pre_production_async(
 
         try:
             mode_override_key_hint = (
-                ", 'mode_override' ('reference', 'i2v_chaining', or 'video_extend')"
-                if state.mode == "hybrid" else ""
+                ", 'mode_override' ('reference', 'i2v_chaining', 'video_extend', or 'tpvg_tts'), 'mode_rationale' (str)"
+                if state.mode in ("auto", "hybrid") else ""
             )
             storyboard_prompt = (
                 f"You are the StoryboarderAgent. Convert the following screenplay into a structured {state.num_shots}-scene video storyboard with custom quality evaluation criteria for each scene.\n\n"
@@ -1246,11 +1255,15 @@ async def run_pre_production_async(
                 raw_override = item.get("mode_override")
                 valid_override = (
                     raw_override
-                    if raw_override in ("reference", "i2v_chaining", "video_extend")
+                    if raw_override in ("reference", "i2v_chaining", "video_extend", "tpvg_tts")
                     else None
                 )
-                if state.mode == "hybrid" and valid_override is None:
-                    valid_override = "reference" if idx == 0 else "video_extend"
+                if state.mode in ("auto", "hybrid") and valid_override is None:
+                    has_sp = bool(item.get("spoken_dialogue") or (idx == 0 and state.voice_transcript))
+                    if idx == 0:
+                        valid_override = "tpvg_tts" if (has_sp and state.reference_assets_b64) else ("reference" if state.reference_assets_b64 else "i2v_chaining")
+                    else:
+                        valid_override = "video_extend"
                 parsed_entries.append(
                     StoryboardEntry(
                         scene_number=item.get("scene_number", idx + 1),
@@ -1262,6 +1275,7 @@ async def run_pre_production_async(
                             "Check character identity lock, smooth motion, and object persistence.",
                         ),
                         mode_override=valid_override,
+                        mode_rationale=item.get("mode_rationale"),
                     )
                 )
             state.storyboard = parsed_entries
@@ -1273,7 +1287,8 @@ async def run_pre_production_async(
                     description=f"{state.original_intent} - Shot {i + 1}",
                     camera_angle=angles[i % len(angles)],
                     evaluation_criteria="Check character identity lock, lighting stability, smooth motion, and object persistence.",
-                    mode_override=("reference" if i == 0 else "video_extend") if state.mode == "hybrid" else None,
+                    mode_override=("reference" if i == 0 else "video_extend") if state.mode in ("auto", "hybrid") else None,
+                    mode_rationale=("Establish anchor identity" if i == 0 else "Maintain continuous motion") if state.mode in ("auto", "hybrid") else None,
                 )
                 for i in range(state.num_shots)
             ]
@@ -1306,6 +1321,7 @@ async def run_pre_production_async(
             spoken_dialogue=sb.spoken_dialogue if has_sb_dialogue else fallback_dialogues[idx],
             evaluation_criteria=sb.evaluation_criteria,
             mode_override=sb.mode_override,
+            mode_rationale=sb.mode_rationale,
         )
         for idx, sb in enumerate(state.storyboard)
     ]
@@ -1324,10 +1340,14 @@ def run_pre_production(
 
 def _resolve_effective_shot_mode(state: PipelineState, shot: VideoShot, idx: int) -> str:
     """Resolves the active continuity mode ('reference', 'i2v_chaining', or 'video_extend') for a specific shot."""
+    if shot.mode_override == "tpvg_tts":
+        return "reference"
     if shot.mode_override in ("reference", "i2v_chaining", "video_extend"):
         return shot.mode_override
-    if state.mode in ("hybrid", "tpvg_tts"):
-        return "reference" if idx == 0 else "video_extend"
+    if state.mode in ("auto", "hybrid", "tpvg_tts"):
+        if idx == 0:
+            return "reference" if state.reference_assets_b64 else "i2v_chaining"
+        return "video_extend"
     return state.mode
 
 
@@ -1373,9 +1393,10 @@ async def _execute_single_shot(
         else state.resolution
     )
 
-    # In tpvg_tts mode, synthesize Gemini 3.8 TTS WAV for on-camera R2V shots (<= 3s x 5 chunks)
+    # In tpvg_tts mode (or when Auto-Director picks tpvg_tts for this shot), synthesize Gemini 3.8 TTS WAV
     shot_audio_refs_b64: Optional[List[str]] = state.reference_audio_b64 or None
-    if state.mode == "tpvg_tts" and is_r2v_shot and shot.spoken_dialogue and shot.spoken_dialogue.strip():
+    use_tpvg_tts = state.mode == "tpvg_tts" or shot.mode_override == "tpvg_tts"
+    if use_tpvg_tts and is_r2v_shot and shot.spoken_dialogue and shot.spoken_dialogue.strip():
         try:
             wav_bytes, tts_meta = await asyncio.to_thread(
                 synthesize_tts_wav,
@@ -1976,6 +1997,27 @@ async def run_production_loop_async(
         )
 
     if valid_clips and not (is_stopped and is_stopped()):
+        # 4b. EditorAgent Auto-Cut (EDL trim/swap/transitions before final stitch)
+        if state.auto_editor_cut:
+            edl_items, edl_summary = await run_editor_agent_async(state=state, client=rater_client)
+            state.edl = edl_items
+            edl_details = {
+                "summary": edl_summary,
+                "clips_count": len(edl_items),
+                "edl": [it.model_dump() for it in edl_items],
+            }
+            state.log_event(agent="EditorAgent", action="EDITOR_CUT_EDL", details=edl_details)
+            if event_callback:
+                event_callback({
+                    "stage": "completion",
+                    "agent": "EditorAgent",
+                    "action": "EDITOR_CUT_EDL",
+                    "details": edl_details,
+                    "state": state.model_dump(),
+                })
+        elif not state.edl:
+            state.edl = build_default_edl(state)
+
         stitched_filename = f"output_stitched_{len(valid_clips) * 10}s.mp4"
         stitched_path = os.path.join(output_dir, stitched_filename)
         if event_callback:
@@ -1989,11 +2031,43 @@ async def run_production_loop_async(
                 },
                 "state": state.model_dump(),
             })
-        state.stitched_video_path = await asyncio.to_thread(stitch_videos, valid_clips, stitched_path)
+
+        # Use EDL stitcher when EditorAgent made real trims/reorders on valid MP4s, else standard stitch_videos
+        edl_has_edits = bool(
+            state.edl
+            and any(
+                it.trim_start_sec > 0.05
+                or (it.trim_end_sec is not None and it.trim_end_sec < max(0.5, it.raw_duration_sec) - 0.15)
+                or it.order != idx + 1
+                for idx, it in enumerate(state.edl)
+            )
+        )
+        if edl_has_edits:
+            clip_map = {
+                s.shot_index: s.video_path
+                for s in state.shots
+                if s.video_path and os.path.exists(s.video_path)
+            }
+            try:
+                state.stitched_video_path = await asyncio.to_thread(
+                    stitch_videos_with_edl,
+                    clip_map,
+                    [it.model_dump() for it in state.edl],
+                    stitched_path,
+                )
+            except Exception as edl_stitch_err:
+                print(f"[EDL Stitch Fallback]: {edl_stitch_err}")
+                state.stitched_video_path = await asyncio.to_thread(stitch_videos, valid_clips, stitched_path)
+        else:
+            state.stitched_video_path = await asyncio.to_thread(stitch_videos, valid_clips, stitched_path)
+
+        stitched_dur = _video_stream_duration(state.stitched_video_path) if state.stitched_video_path else 0.0
+        dur_label = f"{stitched_dur:.1f}s" if stitched_dur > 0.5 else f"{len(valid_clips) * 10}s"
         stitch_details = {
             "clips_count": len(valid_clips),
             "output_path": f"/output/{stitched_filename}",
-            "final_duration": f"{len(valid_clips) * 10}s",
+            "final_duration": dur_label,
+            "edl_applied": edl_has_edits,
         }
         state.log_event(
             agent="FFMPEGStitcherTool",
@@ -2032,6 +2106,28 @@ async def run_production_loop_async(
                     "agent": "QualityRaterAgent",
                     "action": "EVALUATE_MASTER_SEAMS",
                     "details": master_report,
+                    "state": state.model_dump(),
+                })
+
+        # 6. Director Final Video Review (suggests Editor cuts, segment remakes, or shot extensions)
+        if state.auto_director_review and state.stitched_video_path and os.path.exists(state.stitched_video_path):
+            review_report = await run_director_final_review_async(
+                state=state,
+                stitched_video_path=state.stitched_video_path,
+                client=rater_client,
+            )
+            state.director_review_report = review_report.model_dump()
+            state.log_event(
+                agent="DirectorAgent",
+                action="DIRECTOR_FINAL_REVIEW",
+                details=state.director_review_report,
+            )
+            if event_callback:
+                event_callback({
+                    "stage": "completion",
+                    "agent": "DirectorAgent",
+                    "action": "DIRECTOR_FINAL_REVIEW",
+                    "details": state.director_review_report,
                     "state": state.model_dump(),
                 })
 
@@ -2219,4 +2315,132 @@ async def regenerate_single_shot_async(
                     "state": state.model_dump(),
                 })
 
+    return state
+
+
+async def extend_single_shot_async(
+    state: PipelineState,
+    shot_index: int,
+    extend_seconds: float = 4.0,
+    goal: str = "",
+    output_dir: str = "/tmp/vidgen_output",
+    client: Optional[genai.Client] = None,
+    event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> PipelineState:
+    """Extends an existing rendered shot via Omni `video_extend`, appends the tail, and re-stitches the master."""
+    if client is None:
+        client = get_genai_client()
+    os.makedirs(output_dir, exist_ok=True)
+
+    target_idx = next((i for i, s in enumerate(state.shots) if s.shot_index == shot_index), None)
+    if target_idx is None:
+        raise ValueError(f"Shot #{shot_index} not found in pipeline state.")
+
+    shot = state.shots[target_idx]
+    clip_path = shot.video_path or os.path.join(output_dir, f"shot_{shot.shot_index}.mp4")
+    if not os.path.exists(clip_path):
+        raise FileNotFoundError(f"Shot #{shot_index} video not found at {clip_path}")
+
+    tail_b64, tail_sec = await asyncio.to_thread(
+        extract_video_tail,
+        clip_path,
+        Config.VIDEO_EXTEND_INPUT_SECONDS,
+        False,
+    )
+    last_frame_fn = os.path.join(output_dir, f"shot_{shot.shot_index}_pre_extend_last.png")
+    last_frame_b64: Optional[str] = None
+    try:
+        last_frame_b64 = await asyncio.to_thread(extract_last_frame, clip_path, last_frame_fn)
+    except Exception:
+        pass
+
+    ext_goal = goal.strip() if goal else "Continue the exact camera motion, lighting, and natural settle smoothly."
+    ext_prompt = (
+        f"Extend seamlessly from the final frame of this shot: {shot.prompt}. "
+        f"{ext_goal} Single continuous unbroken take, no cuts, no sudden motion snaps. "
+        "The camera movement itself is completely silent."
+    )
+    req_dur = max(4, min(10, int(round(extend_seconds or 4.0))))
+    ext_bytes = await asyncio.to_thread(
+        generate_omni_clip,
+        prompt=ext_prompt,
+        input_video_b64=tail_b64,
+        task="extend",
+        aspect_ratio=state.aspect_ratio,
+        resolution=state.resolution,
+        duration=req_dur,
+        client=client,
+    )
+    if tail_sec > 0:
+        ext_bytes = await asyncio.to_thread(
+            trim_video_prefix,
+            ext_bytes,
+            tail_sec,
+            float(req_dur),
+            last_frame_b64,
+        )
+
+    ext_tail_path = os.path.join(output_dir, f"shot_{shot.shot_index}_ext_tail.mp4")
+    with open(ext_tail_path, "wb") as fp:
+        fp.write(ext_bytes)
+
+    orig_backup = os.path.join(output_dir, f"shot_{shot.shot_index}_pre_ext.mp4")
+    with open(clip_path, "rb") as src, open(orig_backup, "wb") as dst:
+        dst.write(src.read())
+
+    merged_path = os.path.join(output_dir, f"shot_{shot.shot_index}.mp4")
+    await asyncio.to_thread(stitch_videos, [orig_backup, ext_tail_path], merged_path, 0.04)
+    shot.video_path = merged_path
+    new_dur = _video_stream_duration(merged_path)
+    if new_dur > 0.5:
+        shot.raw_duration_sec = round(new_dur, 2)
+    shot.mode_override = "video_extend"
+
+    frame_fn = os.path.join(output_dir, f"shot_{shot.shot_index}_last_frame.png")
+    try:
+        shot.extracted_last_frame_b64 = await asyncio.to_thread(extract_last_frame, merged_path, frame_fn)
+    except Exception:
+        pass
+
+    # Update EDL entry for this shot to expose the extended duration
+    if not state.edl:
+        state.edl = build_default_edl(state)
+    for item in state.edl:
+        if item.shot_index == shot.shot_index:
+            item.raw_duration_sec = round(new_dur or (item.raw_duration_sec + req_dur), 2)
+            item.trim_end_sec = item.raw_duration_sec
+            item.action = f"EXTENDED (+{req_dur}s)"
+            item.editor_note = f"Extended Shot #{shot.shot_index} by +{req_dur}s via video_extend."
+
+    ext_details = {
+        "shot_index": shot.shot_index,
+        "extend_seconds": req_dur,
+        "new_duration_sec": shot.raw_duration_sec,
+        "video_path": f"/output/shot_{shot.shot_index}.mp4",
+    }
+    state.log_event(agent="GeminiOmniFlash", action="EXTEND_SHOT", details=ext_details)
+    if event_callback:
+        event_callback({
+            "stage": "production_loop",
+            "agent": "GeminiOmniFlash",
+            "action": "EXTEND_SHOT",
+            "shot_index": shot.shot_index,
+            "details": ext_details,
+            "state": state.model_dump(),
+        })
+
+    # Re-stitch master with updated EDL
+    clip_map = {
+        s.shot_index: s.video_path
+        for s in state.shots
+        if s.video_path and os.path.exists(s.video_path)
+    }
+    if clip_map:
+        stitched_path = os.path.join(output_dir, f"output_stitched_{len(clip_map) * 10}s.mp4")
+        state.stitched_video_path = await asyncio.to_thread(
+            stitch_videos_with_edl,
+            clip_map,
+            [it.model_dump() for it in state.edl],
+            stitched_path,
+        )
     return state
