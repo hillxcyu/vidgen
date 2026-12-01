@@ -366,11 +366,15 @@
         <div id="trajectoryLogPanel" class="hidden max-h-56 overflow-y-auto border-t border-[var(--card-border)] p-2.5 space-y-1.5 text-xs bg-[var(--bg)] font-mono"></div>
       </div>
 
-      <!-- TAB 3: ASSETS & VOICE (Right Panel Tab!) -->
+      <!-- TAB 3: ASSETS & VOICE (Right Panel Tab — filters to clicked shot's used assets!) -->
       <div id="rpanel-assets" class="hidden flex-1 overflow-y-auto p-3 space-y-3.5 text-xs">
+        <div id="assetsFilterBar" class="hidden p-2 rounded-lg bg-[var(--card)] border border-[var(--primary)] flex items-center justify-between gap-2">
+          <span id="assetsFilterLabel" class="font-semibold text-[var(--primary)]">Showing Shot #1 Assets</span>
+          <button type="button" onclick="clearShotAssetFilter()" class="px-2 py-0.5 rounded border border-[var(--card-border)] hover:border-[var(--primary)] text-[var(--fg)] cursor-pointer">Show All</button>
+        </div>
         <div class="p-3 rounded-lg border border-dashed border-[var(--card-border)] bg-[var(--card)] text-center space-y-2">
-          <div class="font-semibold">Reference Photos &amp; Nano Banana Prep</div>
-          <div class="text-[var(--muted)]">Isolates real backgrounds to <code>#FFFFFF</code> &amp; splits multi-object photos</div>
+          <div class="font-semibold">Reference Anchors &amp; Nano Banana Prep</div>
+          <div class="text-[var(--muted)]">Canonical <code>#FFFFFF</code> anchors planned per shot &amp; reused for identity lock</div>
           <div class="flex items-center justify-center gap-2">
             <label class="px-2.5 py-1.5 rounded-md border border-[var(--card-border)] hover:border-[var(--primary)] font-medium cursor-pointer">
               + Add Photo
@@ -382,7 +386,7 @@
           </div>
         </div>
         <div id="rightAssetsGrid" class="grid grid-cols-2 gap-2">
-          <div class="col-span-2 text-center text-[var(--muted)] py-2">No reference images uploaded yet.</div>
+          <div class="col-span-2 text-center text-[var(--muted)] py-2">No reference anchors yet.</div>
         </div>
 
         <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--card-border)] space-y-2">
@@ -437,16 +441,24 @@
         <label class="block text-xs font-semibold text-[var(--muted)] mb-1">Spoken Dialogue (optional)</label>
         <input id="editModalDialogue" type="text" class="w-full rounded-lg bg-[var(--bg)] border border-[var(--card-border)] px-2.5 py-1.5 text-xs text-[var(--fg)] focus:outline-none" />
       </div>
-      <div class="flex items-center justify-between gap-2 text-xs">
+      <div class="flex items-center justify-between gap-2 text-xs flex-wrap">
         <label class="flex items-center gap-2 cursor-pointer">
           <input id="editModalDraft" type="checkbox" checked class="accent-[var(--primary)]" />
           <span>Draft Mode (360p → Upscale)</span>
         </label>
-        <select id="editModalBudget" class="rounded bg-[var(--bg)] border border-[var(--card-border)] px-2 py-1">
-          <option value="2">Budget: 2 Attempts</option>
-          <option value="3" selected>Budget: 3 Attempts</option>
-          <option value="5">Budget: 5 Attempts</option>
-        </select>
+        <div class="flex items-center gap-1.5">
+          <select id="editModalMode" class="rounded bg-[var(--bg)] border border-[var(--card-border)] px-2 py-1" title="I2V Chain is available for shot editing when prev/next anchor frames are known">
+            <option value="" selected>Mode: Auto (Keep)</option>
+            <option value="reference">Mode: Reference (R2V)</option>
+            <option value="i2v_chaining">Mode: I2V Chain (Prev/Next Frames)</option>
+            <option value="video_extend">Mode: Video Extend</option>
+          </select>
+          <select id="editModalBudget" class="rounded bg-[var(--bg)] border border-[var(--card-border)] px-2 py-1">
+            <option value="2">Budget: 2</option>
+            <option value="3" selected>Budget: 3</option>
+            <option value="5">Budget: 5</option>
+          </select>
+        </div>
       </div>
       <div class="flex justify-end gap-2 pt-1">
         <button type="button" onclick="closeShotEditModal()" class="px-3 py-1.5 rounded-lg border border-[var(--card-border)] text-xs cursor-pointer">Cancel</button>
@@ -468,6 +480,8 @@
       shots: [],            // Live shot cards + rendered video info
       edl: [],              // Ordered EDL items [{shot_index, order, trim_start_sec, trim_end_sec, raw_duration_sec, transition_out, action, editor_note}]
       selectedEdlIdx: 0,
+      selectedShotIndex: null,
+      assetLibrary: [],     // Canonical pre-planned & user anchors [{asset_id, label, category, source, derived_from_asset_id, preview_url}]
       directorReview: null, // {verdict, overall_score, summary, suggestions[]}
       masterQuality: null,
       refImagesB64: [],     // Uploaded or Nano-Banana-prepped base64 refs
@@ -589,32 +603,99 @@
       reader.readAsDataURL(file);
     }
 
+    function selectShot(shotIdx, openAssetsTab = false) {
+      studio.selectedShotIndex = shotIdx;
+      const edlIdx = studio.edl.findIndex(e => e.shot_index === shotIdx);
+      if (edlIdx >= 0) studio.selectedEdlIdx = edlIdx;
+      if (openAssetsTab) switchRightTab("assets");
+      renderStudio();
+    }
+
+    function clearShotAssetFilter() {
+      studio.selectedShotIndex = null;
+      renderAssetsPanels();
+      renderShotCards();
+    }
+
     function renderAssetsPanels() {
       const landingChips = document.getElementById("landingRefChips");
       const landingPrepBtn = document.getElementById("landingPrepBtn");
       const rightGrid = document.getElementById("rightAssetsGrid");
+      const filterBar = document.getElementById("assetsFilterBar");
+      const filterLabel = document.getElementById("assetsFilterLabel");
 
+      // Landing page upload chips
       if (!studio.refMeta.length) {
         landingChips.innerHTML = "";
         landingPrepBtn.classList.add("hidden");
-        rightGrid.innerHTML = `<div class="col-span-2 text-center text-[var(--muted)] py-2">No reference images uploaded yet.</div>`;
+      } else {
+        landingPrepBtn.classList.remove("hidden");
+        landingChips.innerHTML = studio.refMeta.map((m, idx) => `
+          <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--success)] text-xs text-[var(--success)]">
+            ${escapeHtml(m.object_label)} <button type="button" onclick="removeRef(${idx})" class="text-[var(--muted)] hover:text-white ml-1">×</button>
+          </span>`).join("");
+      }
+
+      // Build unified asset list (prefer planned assetLibrary; fallback to uploaded refMeta)
+      const allAssets = (studio.assetLibrary && studio.assetLibrary.length)
+        ? studio.assetLibrary.map(a => ({
+            asset_id: a.asset_id,
+            label: a.label || a.asset_id,
+            category: a.category || "character",
+            source: a.source || "nano_banana_generated",
+            derived_from: a.derived_from_asset_id || null,
+            preview_url: a.preview_url || a.image_b64 || "",
+          }))
+        : studio.refMeta.map((m, idx) => ({
+            asset_id: `ref_${idx + 1}`,
+            label: m.object_label || `ref_${idx + 1}`,
+            category: m.category || "product",
+            source: m.action || "UPLOADED",
+            derived_from: null,
+            preview_url: m.preview_url || m.image_b64 || "",
+            rawIdx: idx,
+          }));
+
+      let displayed = allAssets;
+      if (studio.selectedShotIndex != null && studio.shots.length) {
+        const activeShot = studio.shots.find(s => s.shot_index === studio.selectedShotIndex);
+        const usedIds = activeShot && Array.isArray(activeShot.asset_ids) ? activeShot.asset_ids : [];
+        if (filterBar && filterLabel) {
+          filterBar.classList.remove("hidden");
+          if (usedIds.length) {
+            displayed = allAssets.filter(a => usedIds.includes(a.asset_id));
+            filterLabel.textContent = `Shot #${studio.selectedShotIndex} Assets (${displayed.length} of ${allAssets.length})`;
+          } else {
+            filterLabel.textContent = `Shot #${studio.selectedShotIndex} Assets (All ${allAssets.length})`;
+          }
+        }
+      } else if (filterBar) {
+        filterBar.classList.add("hidden");
+      }
+
+      if (!displayed.length) {
+        rightGrid.innerHTML = `<div class="col-span-2 text-center text-[var(--muted)] py-3">${studio.selectedShotIndex != null ? `No specific reference anchors assigned to Shot #${studio.selectedShotIndex}.` : "No reference anchors yet."}</div>`;
         return;
       }
-      landingPrepBtn.classList.remove("hidden");
-      landingChips.innerHTML = studio.refMeta.map((m, idx) => `
-        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--success)] text-xs text-[var(--success)]">
-          ${escapeHtml(m.object_label)} <button type="button" onclick="removeRef(${idx})" class="text-[var(--muted)] hover:text-white ml-1">×</button>
-        </span>`).join("");
 
-      rightGrid.innerHTML = studio.refMeta.map((m, idx) => `
-        <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--card-border)] space-y-1">
-          <img src="${escapeHtml(m.preview_url || m.image_b64)}" class="w-full h-20 object-contain rounded bg-white border border-[var(--card-border)]" />
-          <div class="flex items-center justify-between gap-1">
-            <span class="font-semibold truncate">${escapeHtml(m.object_label)}</span>
-            <button type="button" onclick="removeRef(${idx})" class="text-[var(--muted)] hover:text-[var(--error)]">✕</button>
-          </div>
-          <div class="font-mono text-[var(--success)]">${escapeHtml(m.action || "READY")}</div>
-        </div>`).join("");
+      rightGrid.innerHTML = displayed.map(m => {
+        const badgeText = m.source === "nano_banana_variant"
+          ? "NB VARIANT"
+          : (m.source === "nano_banana_generated" ? "NANO BANANA" : String(m.source || "USER").toUpperCase().slice(0, 14));
+        return `
+          <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--card-border)] space-y-1">
+            ${m.preview_url ? `<img src="${escapeHtml(m.preview_url)}" class="w-full h-24 object-contain rounded bg-white border border-[var(--card-border)]" />` : `<div class="w-full h-20 rounded bg-[var(--bg)] border border-[var(--card-border)] flex items-center justify-center text-[var(--muted)]">${escapeHtml(m.category)}</div>`}
+            <div class="flex items-center justify-between gap-1">
+              <span class="font-semibold truncate" title="${escapeHtml(m.label)}">${escapeHtml(m.label)}</span>
+              ${m.rawIdx != null ? `<button type="button" onclick="removeRef(${m.rawIdx})" class="text-[var(--muted)] hover:text-[var(--error)]">✕</button>` : ""}
+            </div>
+            <div class="flex items-center justify-between gap-1 font-mono text-[10px]">
+              <span class="text-[var(--success)] truncate">${escapeHtml(badgeText)}</span>
+              <span class="text-[var(--muted)] truncate">${escapeHtml(m.category)}</span>
+            </div>
+            ${m.derived_from ? `<div class="text-[10px] text-[var(--primary)] truncate">Locked to: ${escapeHtml(m.derived_from)}</div>` : ""}
+          </div>`;
+      }).join("");
     }
 
     function removeRef(idx) {
@@ -671,6 +752,8 @@
       studio.originalIntent = prompt;
       studio.shots = [];
       studio.edl = [];
+      studio.assetLibrary = [];
+      studio.selectedShotIndex = null;
       studio.directorReview = null;
       studio.stitchedVideoUrl = null;
       studio.isRunning = true;
@@ -784,20 +867,37 @@
           }));
           renderAssetsPanels();
         }
+      } else if (action === "PLAN_SHOT_ASSETS") {
+        setStageProgress(1);
+        if (Array.isArray(d.assets) && d.assets.length) {
+          studio.assetLibrary = d.assets;
+        }
+        if (Array.isArray(d.shot_assignments)) {
+          d.shot_assignments.forEach(a => {
+            const sh = studio.shots.find(s => s.shot_index === a.scene_number);
+            if (sh) sh.asset_ids = a.asset_ids || [];
+          });
+        }
+        setMasterPlaceholder("Canonical Anchors Generated", `Nano Banana prepared ${studio.assetLibrary.length} identity-locked anchor(s).`);
+        renderStudio();
       } else if (action === "EXPAND_SCRIPT") {
         setStageProgress(2);
         setMasterPlaceholder("Director Screenwriting...", "Drafting scene cadence & visual continuity.");
       } else if (action === "GENERATE_STORYBOARD") {
         setStageProgress(2);
         const scenes = d.scenes || [];
+        if (Array.isArray(d.asset_library) && d.asset_library.length) {
+          studio.assetLibrary = d.asset_library;
+        }
         studio.shots = scenes.map((sc, i) => ({
           shot_index: sc.scene_number || i + 1,
           screenwriting: `${sc.camera_angle || "medium"} shot: ${sc.description || ""}`,
           prompt: `${sc.camera_angle || "medium"} shot: ${sc.description || ""}`,
           spoken_dialogue: sc.spoken_dialogue || null,
           evaluation_criteria: sc.evaluation_criteria || "",
-          mode_override: sc.mode_override || "auto",
+          mode_override: sc.mode_override || "reference",
           mode_rationale: sc.mode_rationale || "",
+          asset_ids: Array.isArray(sc.asset_ids) ? sc.asset_ids : [],
           raw_duration_sec: 10.0,
           video_url: null,
           quality_score: null,
@@ -805,7 +905,7 @@
           live_stage: "script",
           status: "storyboarded",
         }));
-        setMasterPlaceholder("Auto-Director Storyboard Ready", `Generating ${studio.shots.length} shots with per-shot adaptive modes...`);
+        setMasterPlaceholder("Auto-Director Storyboard Ready", `Generating ${studio.shots.length} shots with identity-locked anchors...`);
         renderStudio();
       } else if (action === "OPTIMIZE_PROMPT") {
         setStageProgress(3);
@@ -863,6 +963,9 @@
     function hydrateFromResult(res) {
       if (!res) return;
       if (res.run_id) studio.runId = res.run_id;
+      if (Array.isArray(res.asset_library) && res.asset_library.length) {
+        studio.assetLibrary = res.asset_library;
+      }
       if (Array.isArray(res.shots) && res.shots.length) {
         studio.shots = res.shots.map((s, i) => {
           const prev = studio.shots.find(p => p.shot_index === (s.shot_index || i + 1));
@@ -872,8 +975,9 @@
             prompt: s.prompt || prev?.prompt || "",
             spoken_dialogue: s.spoken_dialogue || null,
             evaluation_criteria: s.evaluation_criteria || "",
-            mode_override: s.mode_override || prev?.mode_override || "auto",
+            mode_override: s.mode_override || prev?.mode_override || "reference",
             mode_rationale: s.mode_rationale || prev?.mode_rationale || "",
+            asset_ids: Array.isArray(s.asset_ids) ? s.asset_ids : (prev?.asset_ids || []),
             raw_duration_sec: Number(s.raw_duration_sec || prev?.raw_duration_sec || 10.0),
             video_url: s.video_url || s.video_path || prev?.video_url || null,
             quality_score: s.quality_score ?? prev?.quality_score ?? null,
@@ -988,7 +1092,7 @@
         const el = document.createElement("div");
         el.style.flex = String(kept);
         el.className = `min-w-[165px] rounded-lg border border-[var(--card-border)] bg-[var(--card)] p-2 cursor-pointer transition ${i === studio.selectedEdlIdx ? "clip-selected" : ""}`;
-        el.onclick = () => { studio.selectedEdlIdx = i; renderStudio(); };
+        el.onclick = () => { selectShot(it.shot_index, false); };
         el.innerHTML = `
           <div class="flex items-center justify-between text-xs mb-1">
             <span class="font-semibold truncate">#${i + 1} · Shot ${it.shot_index}</span>
@@ -1304,6 +1408,8 @@
       }
       grid.innerHTML = studio.shots.map(s => {
         const edlItem = studio.edl.find(e => e.shot_index === s.shot_index);
+        const isSelected = studio.selectedShotIndex === s.shot_index;
+        const usedCount = Array.isArray(s.asset_ids) ? s.asset_ids.length : 0;
         const stageIdx = { script: 1, prompt: 2, render: 3, rater: 4 }[s.live_stage] || 4;
         const stepPill = (idx, label) => {
           const active = idx <= stageIdx;
@@ -1314,22 +1420,23 @@
           : (s.quality_score != null ? `<div class="text-[var(--muted)]">Score: ${Number(s.quality_score).toFixed(2)}</div>` : `<div class="text-[var(--muted)]">Pending AVU audit...</div>`);
 
         return `
-          <article class="rounded-xl border border-[var(--card-border)] bg-[var(--card)] p-3 flex flex-col gap-2 text-xs">
+          <article onclick="selectShot(${s.shot_index}, true)" class="rounded-xl border border-[var(--card-border)] bg-[var(--card)] p-3 flex flex-col gap-2 text-xs cursor-pointer transition ${isSelected ? "clip-selected" : "hover:border-[var(--primary)]/60"}">
             <div class="flex items-center justify-between gap-1.5 flex-wrap">
               <div class="flex items-center gap-1.5">
                 <span class="font-semibold">Shot #${s.shot_index}</span>
-                <span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--primary)] text-[var(--primary)] font-mono">${escapeHtml(s.mode_override || "auto")}</span>
+                <span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--primary)] text-[var(--primary)] font-mono">${escapeHtml(s.mode_override || "reference")}</span>
                 ${s.quality_score != null ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--success)] text-[var(--success)] font-mono">${Number(s.quality_score).toFixed(2)}</span>` : ""}
+                ${usedCount > 0 ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--card-border)] text-[var(--muted)] font-mono">Assets: ${usedCount}</span>` : ""}
               </div>
-              <div class="flex items-center gap-1">
+              <div class="flex items-center gap-1" onclick="event.stopPropagation()">
                 <button type="button" onclick="extendShot(${s.shot_index}, 4.0)" class="px-2 py-0.5 rounded border border-[var(--warning)]/70 text-[var(--warning)] cursor-pointer">+4s</button>
                 <button type="button" onclick="openShotEditModal(${s.shot_index})" class="px-2 py-0.5 rounded border border-[var(--card-border)] hover:border-[var(--primary)] cursor-pointer">Remake</button>
               </div>
             </div>
             <div class="flex items-center gap-1 flex-wrap">${stepPill(1, "Script")}${stepPill(2, "Prompt")}${stepPill(3, "Render")}${stepPill(4, "Rater")}</div>
-            ${s.video_url ? `<video src="${escapeHtml(s.video_url)}" controls playsinline class="w-full h-36 rounded-lg bg-black border border-[var(--card-border)] object-cover"></video>` : `<div class="h-24 rounded-lg bg-[var(--bg)] border border-dashed border-[var(--card-border)] flex items-center justify-center text-[var(--muted)]">${s.live_stage === "render" ? "Rendering via Omni Flash..." : "Queued for rendering"}</div>`}
+            ${s.video_url ? `<video src="${escapeHtml(s.video_url)}" controls playsinline onclick="event.stopPropagation()" class="w-full aspect-video rounded-lg bg-black border border-[var(--card-border)] object-contain"></video>` : `<div class="w-full aspect-video rounded-lg bg-[var(--bg)] border border-dashed border-[var(--card-border)] flex items-center justify-center text-[var(--muted)]">${s.live_stage === "render" ? "Rendering via Omni Flash..." : "Queued for rendering"}</div>`}
             <div class="text-[var(--fg)]"><span class="text-[var(--muted)] font-medium">Screenwriting:</span> ${escapeHtml(s.screenwriting || s.prompt)}</div>
-            <details class="rounded-lg border border-[var(--card-border)] bg-[var(--bg)] px-2.5 py-1.5">
+            <details onclick="event.stopPropagation()" class="rounded-lg border border-[var(--card-border)] bg-[var(--bg)] px-2.5 py-1.5">
               <summary class="cursor-pointer text-[var(--muted)] font-medium">Optimized Prompt (folded)</summary>
               <p class="mt-1 text-[var(--fg)] leading-relaxed">${escapeHtml(s.prompt)}</p>
             </details>
@@ -1381,6 +1488,7 @@
       const prompt = document.getElementById("editModalPrompt").value.trim();
       const dialogue = document.getElementById("editModalDialogue").value.trim();
       const draftMode = document.getElementById("editModalDraft").checked;
+      const modeOverride = document.getElementById("editModalMode").value || null;
       const maxAttempts = parseInt(document.getElementById("editModalBudget").value, 10) || 3;
       closeShotEditModal();
 
@@ -1399,6 +1507,7 @@
             goal,
             prompt: prompt || null,
             spoken_dialogue: dialogue || null,
+            mode_override: modeOverride,
             max_attempts: maxAttempts,
             draft_mode: draftMode,
             resolution: document.getElementById("resolutionSelect").value,

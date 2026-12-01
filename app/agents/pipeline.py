@@ -37,7 +37,10 @@ from app.tools.omni_client import (
 )
 from app.tools.stitcher import stitch_videos, stitch_videos_with_edl, _video_stream_duration
 from app.tools.tts_client import split_wav_reference_chunks, synthesize_tts_wav
-from app.tools.reference_prep import preprocess_reference_assets_async
+from app.tools.reference_prep import (
+    preprocess_reference_assets_async,
+    plan_and_generate_shot_assets_async,
+)
 from app.agents.editor import (
     build_default_edl,
     run_editor_agent_async,
@@ -1185,16 +1188,22 @@ async def run_pre_production_async(
             "\nCONTINUOUS EXTENSION RULE (video_extend mode): Design all scenes as one unbroken continuous single-take camera journey where each scene smoothly continues from the exact ending pose and space of the previous scene without hard location cuts."
             if state.mode == "video_extend" else ""
         )
-        hybrid_mode_ctx = (
-            "\nAUTO-DIRECTOR PER-SHOT MODE CHOREOGRAPHY RULE: You have full freedom to select the best generation mode PER SHOT and switch freely between shots! "
-            "Set 'mode_override' for every scene to one of:\n"
-            "- 'tpvg_tts': On-camera spoken spokesperson shot with reference anchor + synchronized Gemini 3.8 TTS lip-sync.\n"
-            "- 'reference': Hero establisher, product macro, or hard-cut location jump that locks #FFFFFF subject/SKU fidelity.\n"
-            "- 'video_extend': Continuous unbroken single-take camera extension from the previous shot's final 5s motion & environment.\n"
-            "- 'i2v_chaining': Pose-locked first-frame Image-to-Video transition from the previous shot's ending frame.\n"
-            "Also provide a concise 'mode_rationale' explaining why you picked that mode for the shot."
-            if state.mode in ("auto", "hybrid") else ""
-        )
+        if state.mode == "auto":
+            hybrid_mode_ctx = (
+                "\nAUTO-DIRECTOR PER-SHOT MODE POLICY (STRICT):\n"
+                "- Use 'reference' (or 'tpvg_tts' when on-camera spoken dialogue with lip-sync is needed) for ALMOST ALL SHOTS so every shot locks directly onto its canonical #FFFFFF character/object identity anchors.\n"
+                "- ONLY use 'video_extend' when a single unbroken continuous take MUST run longer than 15 seconds (requiring a follow-up clip extending the previous shot's final 5s motion).\n"
+                "- NEVER use 'i2v_chaining' during initial storyboard generation ('i2v_chaining' is reserved exclusively for post-generation shot editing when anchor frames from prev/next shots are known).\n"
+                "Set 'mode_override' ('reference', 'tpvg_tts', or 'video_extend') and a concise 'mode_rationale' for every scene."
+            )
+        elif state.mode == "hybrid":
+            hybrid_mode_ctx = (
+                "\nHYBRID MULTI-MODE CHOREOGRAPHY RULE (hybrid mode): Combine continuity methods per scene! "
+                "Set 'mode_override' to 'reference' on Scene 1 and on any hard-cut location jump (to re-lock #FFFFFF SKU/character fidelity), "
+                "'video_extend' when extending an unbroken single-take camera movement within the same space, or 'i2v_chaining' for pose-locked cuts."
+            )
+        else:
+            hybrid_mode_ctx = ""
         r2v_anchor_ctx = (
             "\nREFERENCE-TO-VIDEO SCENE-1 RULE: A studio-white subject/product reference image is provided. Scene 1 (and all scenes) MUST open immediately on Frame 0 inside a rich physical environment—NEVER describe, open on, or transition/dissolve out of a white studio backdrop."
             if state.reference_assets_b64 else ""
@@ -1233,8 +1242,12 @@ async def run_pre_production_async(
 
         try:
             mode_override_key_hint = (
-                ", 'mode_override' ('reference', 'i2v_chaining', 'video_extend', or 'tpvg_tts'), 'mode_rationale' (str)"
-                if state.mode in ("auto", "hybrid") else ""
+                ", 'mode_override' ('reference', 'tpvg_tts', or 'video_extend' ONLY for >15s continuous takes; NEVER 'i2v_chaining'), 'mode_rationale' (str)"
+                if state.mode == "auto"
+                else (
+                    ", 'mode_override' ('reference', 'i2v_chaining', 'video_extend', or 'tpvg_tts'), 'mode_rationale' (str)"
+                    if state.mode == "hybrid" else ""
+                )
             )
             storyboard_prompt = (
                 f"You are the StoryboarderAgent. Convert the following screenplay into a structured {state.num_shots}-scene video storyboard with custom quality evaluation criteria for each scene.\n\n"
@@ -1258,12 +1271,17 @@ async def run_pre_production_async(
                     if raw_override in ("reference", "i2v_chaining", "video_extend", "tpvg_tts")
                     else None
                 )
-                if state.mode in ("auto", "hybrid") and valid_override is None:
-                    has_sp = bool(item.get("spoken_dialogue") or (idx == 0 and state.voice_transcript))
-                    if idx == 0:
-                        valid_override = "tpvg_tts" if (has_sp and state.reference_assets_b64) else ("reference" if state.reference_assets_b64 else "i2v_chaining")
-                    else:
-                        valid_override = "video_extend"
+                if state.mode == "auto":
+                    # Auto-Director policy: R2V ('reference' / 'tpvg_tts') for almost all shots;
+                    # 'video_extend' ONLY when explicitly continuing a >15s unbroken take (never on shot 0);
+                    # NEVER 'i2v_chaining' on initial generation (reserved for shot editing with known prev/next frames).
+                    if valid_override == "i2v_chaining" or (valid_override == "video_extend" and idx == 0):
+                        valid_override = None
+                    if valid_override is None:
+                        has_sp = bool(item.get("spoken_dialogue") or (idx == 0 and state.voice_transcript))
+                        valid_override = "tpvg_tts" if (has_sp and state.voice_transcript) else "reference"
+                elif state.mode == "hybrid" and valid_override is None:
+                    valid_override = "reference" if idx == 0 else "video_extend"
                 parsed_entries.append(
                     StoryboardEntry(
                         scene_number=item.get("scene_number", idx + 1),
@@ -1287,16 +1305,66 @@ async def run_pre_production_async(
                     description=f"{state.original_intent} - Shot {i + 1}",
                     camera_angle=angles[i % len(angles)],
                     evaluation_criteria="Check character identity lock, lighting stability, smooth motion, and object persistence.",
-                    mode_override=("reference" if i == 0 else "video_extend") if state.mode in ("auto", "hybrid") else None,
-                    mode_rationale=("Establish anchor identity" if i == 0 else "Maintain continuous motion") if state.mode in ("auto", "hybrid") else None,
+                    mode_override=(
+                        "reference"
+                        if state.mode == "auto"
+                        else (("reference" if i == 0 else "video_extend") if state.mode == "hybrid" else None)
+                    ),
+                    mode_rationale=(
+                        "R2V identity-locked shot using canonical anchors"
+                        if state.mode == "auto"
+                        else (("Establish anchor identity" if i == 0 else "Maintain continuous motion") if state.mode == "hybrid" else None)
+                    ),
                 )
                 for i in range(state.num_shots)
             ]
+
+    # Plan ahead & generate canonical identity anchors via Nano Banana (reusing existing anchors across shots)
+    if state.mode == "auto" and state.storyboard and not (is_stopped and is_stopped()):
+        try:
+            await plan_and_generate_shot_assets_async(
+                state=state,
+                output_dir=output_dir,
+                client=client,
+                event_callback=event_callback,
+            )
+            state.log_event(
+                agent="AssetPlannerAgent",
+                action="PLAN_SHOT_ASSETS",
+                details={
+                    "total_assets": len(state.asset_library),
+                    "assets": [
+                        {
+                            "asset_id": a.asset_id,
+                            "label": a.label,
+                            "category": a.category,
+                            "source": a.source,
+                            "derived_from_asset_id": a.derived_from_asset_id,
+                            "preview_url": a.preview_url,
+                        }
+                        for a in state.asset_library
+                    ],
+                },
+            )
+        except Exception as asset_err:
+            print(f"[AssetPlanner Notice] Skipped asset pre-generation: {asset_err}")
 
     sb_details = {
         "status": "COMPLETED",
         "scenes_count": len(state.storyboard),
         "scenes": [sb.model_dump() for sb in state.storyboard],
+        "asset_library": [
+            {
+                "asset_id": a.asset_id,
+                "label": a.label,
+                "category": a.category,
+                "description": a.description,
+                "source": a.source,
+                "derived_from_asset_id": a.derived_from_asset_id,
+                "preview_url": a.preview_url,
+            }
+            for a in (state.asset_library or [])
+        ],
     }
     state.log_event(
         agent="StoryboarderAgent",
@@ -1322,6 +1390,7 @@ async def run_pre_production_async(
             evaluation_criteria=sb.evaluation_criteria,
             mode_override=sb.mode_override,
             mode_rationale=sb.mode_rationale,
+            asset_ids=list(sb.asset_ids or []),
         )
         for idx, sb in enumerate(state.storyboard)
     ]
@@ -1344,11 +1413,25 @@ def _resolve_effective_shot_mode(state: PipelineState, shot: VideoShot, idx: int
         return "reference"
     if shot.mode_override in ("reference", "i2v_chaining", "video_extend"):
         return shot.mode_override
-    if state.mode in ("auto", "hybrid", "tpvg_tts"):
-        if idx == 0:
-            return "reference" if state.reference_assets_b64 else "i2v_chaining"
-        return "video_extend"
+    if state.mode == "auto":
+        return "reference"
+    if state.mode in ("hybrid", "tpvg_tts"):
+        return "reference" if idx == 0 else "video_extend"
     return state.mode
+
+
+def _resolve_shot_reference_images(state: PipelineState, shot: VideoShot) -> List[str]:
+    """Returns ONLY the canonical reference images assigned to this shot via `shot.asset_ids` (fallback: global refs)."""
+    if shot.asset_ids and state.asset_library:
+        lib_map = {a.asset_id: a.image_b64 for a in state.asset_library if a.image_b64}
+        filtered = [lib_map[aid] for aid in shot.asset_ids if aid in lib_map]
+        if filtered:
+            return filtered[:6]
+    if state.asset_library:
+        all_lib = [a.image_b64 for a in state.asset_library if a.image_b64]
+        if all_lib:
+            return all_lib[:6]
+    return list(state.reference_assets_b64 or [])[:6]
 
 
 async def _execute_single_shot(
@@ -1369,10 +1452,11 @@ async def _execute_single_shot(
 ) -> Optional[str]:
     """Executes PromptOptimizer -> HealthChecker -> Omni -> OpenCV Guardrails -> Auto-Rater v2 with Best-of-K Checkpointing."""
     clip_filename = os.path.join(output_dir, f"shot_{shot.shot_index}.mp4")
+    shot_ref_images = _resolve_shot_reference_images(state, shot)
     is_extend_shot = effective_mode == "video_extend" and prev_video_tail_b64 is not None
     is_i2v_shot = effective_mode == "i2v_chaining" and prev_frame_b64 is not None
     is_r2v_shot = bool(
-        state.reference_assets_b64
+        shot_ref_images
         and (
             effective_mode == "reference"
             or (effective_mode == "i2v_chaining" and not prev_frame_b64)
@@ -1502,7 +1586,7 @@ async def _execute_single_shot(
             break
 
         # 3. Gemini Omni Flash Video Generation
-        use_refs = state.reference_assets_b64 if is_r2v_shot else None
+        use_refs = shot_ref_images if is_r2v_shot else None
         shot_task = (
             "extend"
             if is_extend_shot
@@ -1678,7 +1762,7 @@ async def _execute_single_shot(
             video_path=clip_filename,
             evaluation_criteria=effective_eval_criteria,
             spoken_dialogue=shot.spoken_dialogue,
-            reference_images_b64=state.reference_assets_b64 if state.reference_assets_b64 else None,
+            reference_images_b64=shot_ref_images if shot_ref_images else None,
             prev_last_frame_b64=boundary_ref_b64,
             deterministic_signals=det_signals,
             is_r2v_shot=is_r2v_shot,

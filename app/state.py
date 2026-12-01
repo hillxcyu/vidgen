@@ -35,6 +35,17 @@ class DirectorReviewReport(BaseModel):
     suggestions: List[DirectorReviewSuggestion] = Field(default_factory=list)
 
 
+class ReferenceAsset(BaseModel):
+    asset_id: str
+    label: str
+    category: Literal["character", "product", "prop", "animal", "environment", "other"] = "character"
+    description: str = ""
+    source: Literal["user_upload", "nano_banana_generated", "nano_banana_variant"] = "nano_banana_generated"
+    derived_from_asset_id: Optional[str] = None
+    image_b64: Optional[str] = None
+    preview_url: Optional[str] = None
+
+
 class VideoShot(BaseModel):
     shot_index: int
     prompt: str
@@ -42,6 +53,7 @@ class VideoShot(BaseModel):
     evaluation_criteria: Optional[str] = None
     mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend", "tpvg_tts"]] = None
     mode_rationale: Optional[str] = None
+    asset_ids: List[str] = Field(default_factory=list)
     video_path: Optional[str] = None
     draft_video_path: Optional[str] = None
     raw_duration_sec: Optional[float] = None
@@ -61,6 +73,7 @@ class StoryboardEntry(BaseModel):
     evaluation_criteria: Optional[str] = None
     mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend", "tpvg_tts"]] = None
     mode_rationale: Optional[str] = None
+    asset_ids: List[str] = Field(default_factory=list)
     visual_elements: List[str] = Field(default_factory=list)
 
 
@@ -84,6 +97,7 @@ class PipelineState(BaseModel):
     auto_editor_cut: bool = True
     auto_director_review: bool = True
     preprocessed_reference_metadata: List[Dict[str, Any]] = Field(default_factory=list)
+    asset_library: List[ReferenceAsset] = Field(default_factory=list)
     screenplay_draft: Optional[str] = None
     storyboard: List[StoryboardEntry] = Field(default_factory=list)
     shots: List[VideoShot] = Field(default_factory=list)

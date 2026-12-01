@@ -327,3 +327,298 @@ async def preprocess_reference_assets_async(
             "details": summary_details,
         })
     return prepared
+
+
+class PlannedAssetSpec(BaseModel):
+    """A canonical character, animal, product, or prop anchor planned ahead for the storyboard."""
+
+    asset_id: str = Field(description="Stable snake_case ID (e.g. 'barnaby_terrier', 'mia_girl', 'red_dog_bowl').")
+    label: str = Field(description="Human-readable short name.")
+    category: Literal["character", "product", "prop", "animal", "environment", "other"] = "character"
+    description: str = Field(description="Exact, consistent visual design description for Nano Banana anchor generation.")
+    reuse_existing_asset_id: Optional[str] = Field(
+        default=None,
+        description="If reusing an already-uploaded canonical anchor as-is, put its asset_id here.",
+    )
+    derived_from_asset_id: Optional[str] = Field(
+        default=None,
+        description="If generating a new outfit/state variant of an existing character/object, put the base canonical asset_id here so Nano Banana preserves identity.",
+    )
+
+
+class ShotAssetAssignment(BaseModel):
+    """Maps a 1-based scene_number to ONLY the asset_ids actually appearing in that shot."""
+
+    scene_number: int
+    asset_ids: List[str] = Field(default_factory=list)
+
+
+class ShotAssetPlan(BaseModel):
+    """Full pre-production asset plan across all shots."""
+
+    assets: List[PlannedAssetSpec] = Field(default_factory=list)
+    shot_assignments: List[ShotAssetAssignment] = Field(default_factory=list)
+
+
+def _call_nanobanana_image(
+    contents: List[Any],
+    aspect_ratio: str = "1:1",
+    client: Optional[genai.Client] = None,
+) -> bytes:
+    """Invokes Nano Banana (with fallback model) and extracts final non-thought image bytes."""
+    active_client = client or get_genai_client(timeout_ms=Config().RATER_TIMEOUT_MS)
+    cfg = types.GenerateContentConfig(
+        response_modalities=["IMAGE"],
+        image_config=types.ImageConfig(aspect_ratio=aspect_ratio),
+    )
+    try:
+        resp = active_client.models.generate_content(model=IMAGE_GEN_MODEL, contents=contents, config=cfg)
+    except Exception as primary_err:
+        err_text = str(primary_err)
+        if (
+            IMAGE_GEN_FALLBACK_MODEL
+            and IMAGE_GEN_FALLBACK_MODEL != IMAGE_GEN_MODEL
+            and any(tok in err_text for tok in ("404", "not_found", "NotFound", "403", "PERMISSION_DENIED"))
+        ):
+            resp = active_client.models.generate_content(model=IMAGE_GEN_FALLBACK_MODEL, contents=contents, config=cfg)
+        else:
+            raise
+
+    final_img_bytes: Optional[bytes] = None
+    for cand in getattr(resp, "candidates", None) or []:
+        content = getattr(cand, "content", None)
+        for part in getattr(content, "parts", None) or []:
+            if bool(getattr(part, "thought", False)):
+                continue
+            inline = getattr(part, "inline_data", None)
+            raw_data = getattr(inline, "data", None) if inline is not None else None
+            if raw_data:
+                final_img_bytes = base64.b64decode(raw_data) if isinstance(raw_data, str) else raw_data
+    if not final_img_bytes:
+        raise RuntimeError("Nano Banana returned no non-thought image bytes.")
+    return final_img_bytes
+
+
+def generate_anchor_with_nanobanana(
+    label: str,
+    description: str,
+    category: str = "character",
+    base_anchor_b64: Optional[str] = None,
+    aspect_ratio: str = "1:1",
+    client: Optional[genai.Client] = None,
+) -> bytes:
+    """Generates a canonical `#FFFFFF` studio anchor (or identity-locked variant) via Nano Banana."""
+    contents: List[Any] = []
+    if base_anchor_b64:
+        decoded = decode_valid_image_b64(base_anchor_b64)
+        if decoded:
+            contents.append(types.Part.from_bytes(data=decoded[0], mime_type=decoded[1]))
+            prompt = (
+                f"Generate a new reference anchor of the EXACT SAME identity from the attached image, updated as '{label}': {description}. "
+                "STRICT IDENTITY LOCK: Preserve the exact facial features, age, hair/fur color & markings, body proportions, and unique traits from the attached canonical anchor. "
+                "Render centered on a seamless pure solid white (#FFFFFF) studio background with soft even lighting, full subject visible, zero text or watermarks."
+            )
+            contents.append(prompt)
+            return _call_nanobanana_image(contents, aspect_ratio=aspect_ratio, client=client)
+
+    if category == "environment":
+        prompt = (
+            f"Create a clean, photorealistic cinematic location reference plate for '{label}': {description}. "
+            "No characters or people in frame, natural lighting, zero text, zero watermarks, full edge-to-edge composition."
+        )
+        return _call_nanobanana_image([prompt], aspect_ratio="16:9", client=client)
+
+    prompt = (
+        f"Create a photorealistic canonical studio reference anchor of a single isolated {category} '{label}': {description}. "
+        "Centered on a seamless, pure solid white (#FFFFFF) studio background. Soft even studio lighting, sharp focus, "
+        "full body/object clearly visible without cropping, zero background clutter, zero text, zero watermarks."
+    )
+    return _call_nanobanana_image([prompt], aspect_ratio=aspect_ratio, client=client)
+
+
+async def plan_and_generate_shot_assets_async(
+    state: Any,
+    output_dir: Optional[str] = None,
+    client: Optional[genai.Client] = None,
+    event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> List[Any]:
+    """Plans canonical character/object anchors across the storyboard, reuses existing anchors,
+    generates missing/variant anchors via Nano Banana, and assigns per-shot `asset_ids`."""
+    from app.state import ReferenceAsset
+
+    if not state.storyboard:
+        return list(state.asset_library or [])
+
+    active_client = client or get_genai_client(timeout_ms=Config().RATER_TIMEOUT_MS)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+
+    # 1. Seed library with any existing user-uploaded / prepped anchors
+    library_by_id: Dict[str, ReferenceAsset] = {a.asset_id: a for a in (state.asset_library or [])}
+    if not library_by_id and state.reference_assets_b64:
+        meta_list = state.preprocessed_reference_metadata or []
+        for idx, b64_img in enumerate(state.reference_assets_b64):
+            meta = meta_list[idx] if idx < len(meta_list) else {}
+            raw_lbl = str(meta.get("object_label") or f"user_ref_{idx + 1}")
+            aid = "".join(c if c.isalnum() or c == "_" else "_" for c in raw_lbl.lower()).strip("_") or f"user_ref_{idx + 1}"
+            if aid in library_by_id:
+                aid = f"{aid}_{idx + 1}"
+            prev_url = meta.get("preview_url")
+            if not prev_url and output_dir:
+                decoded = decode_valid_image_b64(b64_img)
+                if decoded:
+                    fn = f"anchor_{aid}.png"
+                    with open(os.path.join(output_dir, fn), "wb") as fp:
+                        fp.write(decoded[0])
+                    prev_url = f"/output/{fn}"
+            library_by_id[aid] = ReferenceAsset(
+                asset_id=aid,
+                label=raw_lbl,
+                category=meta.get("category") if meta.get("category") in ("character", "product", "prop", "animal", "environment", "other") else "product",
+                description=str(meta.get("reason") or f"User-provided canonical anchor: {raw_lbl}"),
+                source="user_upload",
+                image_b64=b64_img,
+                preview_url=prev_url,
+            )
+
+    existing_summary = [
+        {"asset_id": a.asset_id, "label": a.label, "category": a.category, "description": a.description}
+        for a in library_by_id.values()
+    ]
+    scenes_summary = [
+        {
+            "scene_number": sb.scene_number,
+            "camera_angle": sb.camera_angle,
+            "description": sb.description,
+            "mode_override": sb.mode_override,
+        }
+        for sb in state.storyboard
+    ]
+
+    plan_prompt = (
+        "You are the Pre-Production Asset Planner for a multi-shot Gemini Omni R2V commercial.\n"
+        f"Original Brief: {state.original_intent}\n"
+        f"Existing Canonical Anchors (MUST REUSE whenever possible): {json.dumps(existing_summary, ensure_ascii=False)}\n"
+        f"Storyboard Scenes: {json.dumps(scenes_summary, ensure_ascii=False)}\n\n"
+        "RULES:\n"
+        "1. Identify all recurring hero characters, animals, products, and signature props across the storyboard (typically 1 to 5 total canonical anchors).\n"
+        "2. ALWAYS reuse an existing anchor's `asset_id` (`reuse_existing_asset_id`) if that character/object already exists.\n"
+        "3. Only define a NEW anchor if a shot introduces a character/animal/object NOT in existing anchors, OR if a shot requires a distinct visual state/outfit variant — "
+        "in which case set `derived_from_asset_id` to the base character/object's `asset_id` so Nano Banana preserves exact identity.\n"
+        "4. In `shot_assignments`, assign EACH `scene_number` ONLY the `asset_ids` (1 to 4 max) that ACTUALLY appear on screen in that shot. Do NOT include absent characters/objects.\n"
+        "Return strict JSON matching the schema."
+    )
+
+    try:
+        resp = await asyncio.to_thread(
+            active_client.models.generate_content,
+            model=Config().ORCHESTRATOR_MODEL,
+            contents=[plan_prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ShotAssetPlan,
+                temperature=0.1,
+            ),
+        )
+        plan = ShotAssetPlan.model_validate(json.loads((resp.text or "").strip()))
+    except Exception as plan_err:
+        print(f"[AssetPlanner Notice] Falling back to existing anchors: {plan_err}")
+        state.asset_library = list(library_by_id.values())
+        all_ids = list(library_by_id.keys())[:MAX_OMNI_IMAGE_REFS]
+        for sb in state.storyboard:
+            if not sb.asset_ids:
+                sb.asset_ids = list(all_ids)
+        return state.asset_library
+
+    # 2. Generate base new anchors first, then derived variants (so base_anchor_b64 is ready!)
+    base_specs = [a for a in plan.assets if not a.reuse_existing_asset_id and not a.derived_from_asset_id and a.asset_id not in library_by_id]
+    variant_specs = [a for a in plan.assets if not a.reuse_existing_asset_id and a.derived_from_asset_id and a.asset_id not in library_by_id]
+
+    async def _gen_spec(spec: PlannedAssetSpec) -> Optional[ReferenceAsset]:
+        base_b64 = None
+        src_kind: Literal["user_upload", "nano_banana_generated", "nano_banana_variant"] = "nano_banana_generated"
+        if spec.derived_from_asset_id and spec.derived_from_asset_id in library_by_id:
+            base_b64 = library_by_id[spec.derived_from_asset_id].image_b64
+            src_kind = "nano_banana_variant"
+        try:
+            img_bytes = await asyncio.to_thread(
+                generate_anchor_with_nanobanana,
+                spec.label,
+                spec.description,
+                spec.category,
+                base_b64,
+                "1:1",
+                active_client,
+            )
+            img_b64 = base64.b64encode(img_bytes).decode("utf-8")
+            prev_url = None
+            if output_dir:
+                safe_id = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in spec.asset_id.lower())[:40] or "anchor"
+                fn = f"anchor_{safe_id}.png"
+                with open(os.path.join(output_dir, fn), "wb") as fp:
+                    fp.write(img_bytes)
+                prev_url = f"/output/{fn}"
+            return ReferenceAsset(
+                asset_id=spec.asset_id,
+                label=spec.label,
+                category=spec.category,
+                description=spec.description,
+                source=src_kind,
+                derived_from_asset_id=spec.derived_from_asset_id if src_kind == "nano_banana_variant" else None,
+                image_b64=img_b64,
+                preview_url=prev_url,
+            )
+        except Exception as gen_err:
+            print(f"[AssetPlanner Notice] Nano Banana anchor generation failed for '{spec.asset_id}': {gen_err}")
+            return None
+
+    # Cap total new generated anchors per run to 5 for latency/cost discipline
+    for batch in (base_specs[:4], variant_specs[:2]):
+        if not batch:
+            continue
+        results = await asyncio.gather(*(_gen_spec(sp) for sp in batch))
+        for res_asset in results:
+            if res_asset is not None:
+                library_by_id[res_asset.asset_id] = res_asset
+
+    # 3. Bind per-shot asset_ids strictly to valid assets in library_by_id
+    assign_map = {a.scene_number: a.asset_ids for a in plan.shot_assignments}
+    for sb in state.storyboard:
+        raw_ids = assign_map.get(sb.scene_number) or []
+        valid_ids = [aid for aid in raw_ids if aid in library_by_id][:MAX_OMNI_IMAGE_REFS]
+        if not valid_ids and library_by_id:
+            valid_ids = list(library_by_id.keys())[:MAX_OMNI_IMAGE_REFS]
+        sb.asset_ids = valid_ids
+
+    state.asset_library = list(library_by_id.values())
+    # Keep state.reference_assets_b64 populated for backward compatibility with R2V helpers
+    if not state.reference_assets_b64 and state.asset_library:
+        state.reference_assets_b64 = [a.image_b64 for a in state.asset_library[:MAX_OMNI_IMAGE_REFS] if a.image_b64]
+
+    plan_details = {
+        "total_assets": len(state.asset_library),
+        "assets": [
+            {
+                "asset_id": a.asset_id,
+                "label": a.label,
+                "category": a.category,
+                "description": a.description,
+                "source": a.source,
+                "derived_from_asset_id": a.derived_from_asset_id,
+                "preview_url": a.preview_url,
+            }
+            for a in state.asset_library
+        ],
+        "shot_assignments": [
+            {"scene_number": sb.scene_number, "asset_ids": list(sb.asset_ids)}
+            for sb in state.storyboard
+        ],
+    }
+    if event_callback:
+        event_callback({
+            "stage": "pre_production",
+            "agent": "AssetPlannerAgent",
+            "action": "PLAN_SHOT_ASSETS",
+            "details": plan_details,
+        })
+    return state.asset_library

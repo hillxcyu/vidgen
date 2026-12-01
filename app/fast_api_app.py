@@ -625,6 +625,7 @@ async def run_adk_pipeline_background(adk_session: Session):
     action_step_map: Dict[str, int] = {
         "INITIATE_PIPELINE": 1,
         "PREPROCESS_REFERENCES": 1,
+        "PLAN_SHOT_ASSETS": 1,
         "EXPAND_SCRIPT": 2,
         "GENERATE_STORYBOARD": 3,
         "OPTIMIZE_PROMPT": 4,
@@ -752,6 +753,7 @@ async def run_adk_pipeline_background(adk_session: Session):
                     "evaluation_criteria": s.evaluation_criteria,
                     "mode_override": s.mode_override,
                     "mode_rationale": s.mode_rationale,
+                    "asset_ids": list(s.asset_ids or []),
                     "raw_duration_sec": s.raw_duration_sec or float(duration or 10),
                     "quality_score": s.quality_score,
                     "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
@@ -769,6 +771,18 @@ async def run_adk_pipeline_background(adk_session: Session):
             stitched_dur = _video_stream_duration(pipeline_state.stitched_video_path) if pipeline_state.stitched_video_path else 0.0
             final_dur_str = f"{stitched_dur:.1f}s" if stitched_dur > 0.5 else f"{len(completed_shots) * 10}s"
             edl_serialized = [it.model_dump() for it in (pipeline_state.edl or build_default_edl(pipeline_state))]
+            asset_lib_serialized = [
+                {
+                    "asset_id": a.asset_id,
+                    "label": a.label,
+                    "category": a.category,
+                    "description": a.description,
+                    "source": a.source,
+                    "derived_from_asset_id": a.derived_from_asset_id,
+                    "preview_url": a.preview_url,
+                }
+                for a in (pipeline_state.asset_library or [])
+            ]
             result_summary = {
                 "status": "completed",
                 "run_id": target_run_id,
@@ -782,6 +796,7 @@ async def run_adk_pipeline_background(adk_session: Session):
                 "final_duration": final_dur_str,
                 "shots": shots_data,
                 "edl": edl_serialized,
+                "asset_library": asset_lib_serialized,
                 "master_quality_report": pipeline_state.master_quality_report,
                 "director_review_report": pipeline_state.director_review_report,
             }

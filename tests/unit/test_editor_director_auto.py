@@ -28,8 +28,9 @@ from app.agents.editor import (
     run_director_final_review_async,
     run_editor_agent_async,
 )
-from app.agents.pipeline import _resolve_effective_shot_mode
-from app.state import EditDecisionItem, PipelineState, VideoShot
+from app.agents.pipeline import _resolve_effective_shot_mode, _resolve_shot_reference_images
+from app.state import EditDecisionItem, PipelineState, ReferenceAsset, StoryboardEntry, VideoShot
+from app.tools.reference_prep import plan_and_generate_shot_assets_async
 from app.tools.stitcher import _video_stream_duration, stitch_videos_with_edl
 
 
@@ -205,6 +206,9 @@ def test_nle_ui_and_edl_endpoints(tmp_path):
     assert 'id="rpanel-assets"' in html
     assert 'id="directorReviewFeed"' in html
     assert 'id="timelineTrack"' in html
+    assert 'id="assetsFilterBar"' in html
+    assert "aspect-video" in html
+    assert "h-36 rounded-lg bg-black border border-[var(--card-border)] object-cover" not in html
 
     c1 = _make_dummy_mp4(str(tmp_path / "shot_1.mp4"), seconds=3.0)
     with patch("app.fast_api_app.OUTPUT_DIR", str(tmp_path)):
@@ -219,3 +223,62 @@ def test_nle_ui_and_edl_endpoints(tmp_path):
         body = edl_resp.json()
         assert body["status"] == "ok"
         assert body["stitched_video"].startswith("/output/output_stitched_edl_")
+
+
+@pytest.mark.asyncio
+async def test_asset_planner_reuses_and_generates_identity_locked_anchors(tmp_path):
+    """Asset planner generates canonical anchors, derives variants from base anchor, and filters per-shot refs."""
+    state = PipelineState(
+        original_intent="Barnaby terrier and Mia girl cottage story",
+        mode="auto",
+        storyboard=[
+            StoryboardEntry(scene_number=1, description="Barnaby trots down dirt road", mode_override="reference"),
+            StoryboardEntry(scene_number=2, description="Barnaby soaked in rain meets Mia at porch", mode_override="reference"),
+        ],
+    )
+    mock_client = MagicMock()
+    plan_resp = MagicMock()
+    plan_resp.text = json.dumps({
+        "assets": [
+            {"asset_id": "barnaby", "label": "Barnaby", "category": "animal", "description": "Scruffy golden terrier with red bandana"},
+            {"asset_id": "mia", "label": "Mia", "category": "character", "description": "Six-year-old girl in mustard knit cardigan"},
+            {
+                "asset_id": "barnaby_wet",
+                "label": "Barnaby (Wet)",
+                "category": "animal",
+                "description": "Same scruffy golden terrier wet from rain",
+                "derived_from_asset_id": "barnaby",
+            },
+        ],
+        "shot_assignments": [
+            {"scene_number": 1, "asset_ids": ["barnaby"]},
+            {"scene_number": 2, "asset_ids": ["barnaby_wet", "mia"]},
+        ],
+    })
+    mock_client.models.generate_content.return_value = plan_resp
+
+    # Fake 1x1 PNG bytes returned by Nano Banana
+    fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?\x00\x05\xfe\x02\xfe\xdc\xccY\xe7\x00\x00\x00\x00IEND\xaeB`\x82"
+    base_calls = []
+
+    def _fake_nb(label, desc, category="character", base_anchor_b64=None, aspect_ratio="1:1", client=None):
+        base_calls.append((label, base_anchor_b64 is not None))
+        return fake_png
+
+    with patch("app.tools.reference_prep.generate_anchor_with_nanobanana", side_effect=_fake_nb):
+        lib = await plan_and_generate_shot_assets_async(state=state, output_dir=str(tmp_path), client=mock_client)
+
+    ids = {a.asset_id for a in lib}
+    assert ids == {"barnaby", "mia", "barnaby_wet"}
+    # Variant 'Barnaby (Wet)' MUST have received Barnaby's base anchor for identity lock
+    assert ("Barnaby (Wet)", True) in base_calls
+    assert state.storyboard[0].asset_ids == ["barnaby"]
+    assert state.storyboard[1].asset_ids == ["barnaby_wet", "mia"]
+
+    # Verify per-shot reference filtering returns ONLY that shot's assigned anchors
+    shot1 = VideoShot(shot_index=1, prompt="s1", asset_ids=["barnaby"])
+    shot2 = VideoShot(shot_index=2, prompt="s2", asset_ids=["barnaby_wet", "mia"])
+    assert len(_resolve_shot_reference_images(state, shot1)) == 1
+    assert len(_resolve_shot_reference_images(state, shot2)) == 2
+    assert _resolve_effective_shot_mode(state, shot1, 0) == "reference"
+    assert _resolve_effective_shot_mode(state, shot2, 1) == "reference"
