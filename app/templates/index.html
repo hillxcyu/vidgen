@@ -774,6 +774,17 @@
                     </div>
 
                     <div class="preview-grid" id="refPreviewGrid"></div>
+
+                    <div style="margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(56, 189, 248, 0.2); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;">
+                        <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; margin: 0;">
+                            <input type="checkbox" id="autoPreprocessRefsCheckbox" checked style="width: 15px; height: 15px; accent-color: #38bdf8;">
+                            <span>✨ Auto-Prep Anchors via Nano Banana (isolate <code>#FFFFFF</code> bg &amp; split multi-object photos)</span>
+                        </label>
+                        <button type="button" id="prepRefsBtn" class="btn-secondary" onclick="window.preprocessReferencesNow()" style="font-size: 11px; padding: 6px 12px; border-color: #38bdf8; color: #7dd3fc;">
+                            🪄 Prep Anchors Now
+                        </button>
+                    </div>
+                    <div id="refPrepStatus" style="font-size: 11px; color: #94a3b8; margin-top: 6px;"></div>
                 </div>
 
                 <!-- Google Omni Control String & Production Loop Parameters Row -->
@@ -1035,6 +1046,52 @@
                 } else {
                     refPanel.classList.remove("active-panel");
                 }
+            }
+        };
+
+        window.preprocessReferencesNow = async function() {
+            var btn = document.getElementById("prepRefsBtn");
+            var st = document.getElementById("refPrepStatus");
+            var grid = document.getElementById("refPreviewGrid");
+            var badge = document.getElementById("refCountBadge");
+            if (!window.refImagesB64 || !window.refImagesB64.length) {
+                if (st) st.innerText = "Upload at least one reference image first.";
+                return;
+            }
+            if (btn) btn.disabled = true;
+            if (st) st.innerText = "⏳ Inspecting reference image(s) with Gemini 3.8 Flash & generating #FFFFFF Nano Banana anchors...";
+            try {
+                var resp = await fetch("/api/references/preprocess", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ reference_assets_b64: window.refImagesB64, max_refs: 6 })
+                });
+                var data = await resp.json();
+                if (!resp.ok) throw new Error(data.detail || "Preprocessing failed");
+                var items = data.items || [];
+                window.refImagesB64 = items.map(function(it) { return it.image_b64; });
+                if (badge) badge.innerText = window.refImagesB64.length + " assets";
+                if (grid) {
+                    grid.innerHTML = "";
+                    items.forEach(function(it, idx) {
+                        var wrap = document.createElement("div");
+                        wrap.style.cssText = "background:#0f172a;border:1px solid #334155;border-radius:8px;padding:6px;text-align:center;";
+                        wrap.innerHTML =
+                            '<img src="data:image/png;base64,' + it.image_b64 + '" style="width:100%;height:76px;object-fit:contain;background:#fff;border-radius:4px;">' +
+                            '<div style="font-size:10px;color:#7dd3fc;margin-top:4px;font-weight:600;">' + escapeHtml(it.object_label || ("ref_" + (idx + 1))) + '</div>' +
+                            '<div style="font-size:9px;color:#34d399;">' + escapeHtml(it.action) + '</div>';
+                        grid.appendChild(wrap);
+                    });
+                }
+                var summary = items.map(function(it) { return it.object_label + " (" + it.action + ")"; }).join(", ");
+                if (st) st.innerText = "✅ Prepared " + items.length + " anchor(s): " + summary;
+                // Uncheck auto-prep since anchors are already isolated
+                var autoCb = document.getElementById("autoPreprocessRefsCheckbox");
+                if (autoCb) autoCb.checked = false;
+            } catch (err) {
+                if (st) st.innerText = "⚠️ Prep error: " + err;
+            } finally {
+                if (btn) btn.disabled = false;
             }
         };
 
@@ -1527,6 +1584,8 @@
             var ttsVoiceVal = ttsVoiceSel ? ttsVoiceSel.value : "Kore";
             var ttsStyleIn = document.getElementById("ttsStyleInput");
             var ttsStyleVal = ttsStyleIn ? ttsStyleIn.value.trim() : "";
+            var autoPrepCb = document.getElementById("autoPreprocessRefsCheckbox");
+            var autoPrepVal = autoPrepCb ? Boolean(autoPrepCb.checked) : true;
             var customStoryboard = window.collectStoryboardFromEditor();
 
             if (!prompt) return;
@@ -1582,7 +1641,8 @@
                         tts_style: ttsStyleVal,
                         storyboard: customStoryboard,
                         reference_assets_b64: window.refImagesB64,
-                        reference_audio_b64: window.refAudioB64
+                        reference_audio_b64: window.refAudioB64,
+                        auto_preprocess_refs: autoPrepVal
                     })
                 });
 

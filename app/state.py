@@ -44,6 +44,8 @@ class PipelineState(BaseModel):
     tts_style: str = ""
     reference_assets_b64: List[str] = Field(default_factory=list)
     reference_audio_b64: List[str] = Field(default_factory=list)
+    auto_preprocess_refs: bool = True
+    preprocessed_reference_metadata: List[Dict[str, Any]] = Field(default_factory=list)
     screenplay_draft: Optional[str] = None
     storyboard: List[StoryboardEntry] = Field(default_factory=list)
     shots: List[VideoShot] = Field(default_factory=list)

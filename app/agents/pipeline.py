@@ -37,6 +37,7 @@ from app.tools.omni_client import (
 )
 from app.tools.stitcher import stitch_videos
 from app.tools.tts_client import split_wav_reference_chunks, synthesize_tts_wav
+from app.tools.reference_prep import preprocess_reference_assets_async
 
 
 GENMEDIA_DEFECT_TAXONOMY: Dict[str, Dict[str, str]] = {
@@ -537,7 +538,8 @@ async def optimize_prompt(
     feedback_context = f"\nQuality Rater Feedback to address: '{feedback}'" if feedback else ""
     transcript_context = (
         f"\nExact Spoken Dialogue Transcript: '{voice_transcript}'.\n"
-        "STRICT DIALOGUE RULE: Keep spoken delivery natural and concise so all words finish cleanly before second 8 of the 10-second shot while preserving background ambient sound."
+        "STRICT DIALOGUE RULE: Keep spoken delivery natural and concise so all words finish cleanly before second 8 of the 10-second shot while preserving background ambient sound. "
+        "AVOID QUOTATION MARKS around spoken lines—use a colon (e.g. A woman says: Welcome home.) so Omni does not render literal subtitle text onto the video."
         if voice_transcript else ""
     )
     extend_context = (
@@ -1100,11 +1102,12 @@ async def evaluate_stitched_master(
 
 async def run_pre_production_async(
     state: PipelineState,
+    output_dir: Optional[str] = None,
     client: Optional[genai.Client] = None,
     event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     is_stopped: Optional[Callable[[], bool]] = None
 ) -> PipelineState:
-    """Pre-production block: ScreenwriterAgent -> StoryboarderAgent (Async)."""
+    """Pre-production block: Reference Auto-Prep (Nano Banana) -> ScreenwriterAgent -> StoryboarderAgent."""
     config = Config()
     agents = create_pipeline_agents(config)
     screenwriter = agents["screenwriter"]
@@ -1128,6 +1131,42 @@ async def run_pre_production_async(
             "details": init_details,
             "state": state.model_dump()
         })
+
+    if is_stopped and is_stopped():
+        return state
+
+    if state.reference_assets_b64 and state.auto_preprocess_refs:
+        try:
+            prepared_refs = await preprocess_reference_assets_async(
+                reference_assets_b64=state.reference_assets_b64,
+                output_dir=output_dir,
+                client=client,
+                event_callback=event_callback,
+            )
+            if prepared_refs:
+                state.reference_assets_b64 = [p.image_b64 for p in prepared_refs]
+                state.preprocessed_reference_metadata = [
+                    {
+                        "original_index": p.original_index,
+                        "action": p.action,
+                        "object_label": p.object_label,
+                        "category": p.category,
+                        "reason": p.reason,
+                        "preview_url": p.preview_url,
+                    }
+                    for p in prepared_refs
+                ]
+                state.log_event(
+                    agent="ReferencePrepAgent",
+                    action="PREPROCESS_REFERENCES",
+                    details={
+                        "input_count": len(state.preprocessed_reference_metadata),
+                        "output_count": len(prepared_refs),
+                        "items": state.preprocessed_reference_metadata,
+                    },
+                )
+        except Exception as prep_err:
+            print(f"[ReferencePrep Notice] Auto-preprocessing skipped: {prep_err}")
 
     if is_stopped and is_stopped():
         return state
@@ -2018,7 +2057,7 @@ async def run_pipeline_async(
     is_stopped: Optional[Callable[[], bool]] = None
 ) -> PipelineState:
     """End-to-end execution pipeline (Async)."""
-    state = await run_pre_production_async(state, client=client, event_callback=event_callback, is_stopped=is_stopped)
+    state = await run_pre_production_async(state, output_dir=output_dir, client=client, event_callback=event_callback, is_stopped=is_stopped)
     if is_stopped and is_stopped():
         return state
     state = await run_production_loop_async(state, output_dir=output_dir, client=client, event_callback=event_callback, is_stopped=is_stopped)

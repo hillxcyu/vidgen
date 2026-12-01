@@ -153,6 +153,7 @@ class GenerateRequest(BaseModel):
     tts_style: Optional[str] = ""
     reference_assets_b64: Optional[List[str]] = None
     reference_audio_b64: Optional[List[str]] = None
+    auto_preprocess_refs: Optional[bool] = True
     storyboard: Optional[List[Dict[str, Any]]] = None
     run_id: Optional[str] = None
     session_id: Optional[str] = None
@@ -187,6 +188,11 @@ class AgentChatRequest(BaseModel):
     session_id: Optional[str] = None
     image_b64: Optional[str] = None
     run_context: Optional[Dict[str, Any]] = None
+
+
+class ReferencePreprocessRequest(BaseModel):
+    reference_assets_b64: List[str]
+    max_refs: Optional[int] = 6
 
 
 @contextlib.asynccontextmanager
@@ -410,6 +416,7 @@ async def start_pipeline_endpoint(req: GenerateRequest):
             "tts_style": req.tts_style or "",
             "reference_assets_b64": req.reference_assets_b64 or [],
             "reference_audio_b64": req.reference_audio_b64 or [],
+            "auto_preprocess_refs": True if req.auto_preprocess_refs is None else bool(req.auto_preprocess_refs),
             "storyboard": req.storyboard or [],
             "target_run_id": req.run_id,
             "status": "running",
@@ -570,6 +577,7 @@ async def run_adk_pipeline_background(adk_session: Session):
 
     action_step_map: Dict[str, int] = {
         "INITIATE_PIPELINE": 1,
+        "PREPROCESS_REFERENCES": 1,
         "EXPAND_SCRIPT": 2,
         "GENERATE_STORYBOARD": 3,
         "OPTIMIZE_PROMPT": 4,
@@ -630,6 +638,7 @@ async def run_adk_pipeline_background(adk_session: Session):
             tts_style=tts_style or "",
             reference_assets_b64=reference_assets_b64,
             reference_audio_b64=reference_audio_b64,
+            auto_preprocess_refs=bool(state_dict.get("auto_preprocess_refs", True)),
             storyboard=parsed_sb,
         )
 
@@ -1118,6 +1127,26 @@ async def agent_chat_endpoint(req: AgentChatRequest):
         "reply": reply_text,
         "tool_calls": tool_calls,
         "media_urls": media_urls,
+    }
+
+
+@app.post("/api/references/preprocess")
+async def preprocess_references_endpoint(req: ReferencePreprocessRequest):
+    """On-demand Nano Banana reference preprocessing: isolates `#FFFFFF` background & splits multi-object photos."""
+    from app.tools.reference_prep import preprocess_reference_assets_async
+
+    if not req.reference_assets_b64:
+        raise HTTPException(status_code=400, detail="Provide at least one reference image.")
+    prepared = await preprocess_reference_assets_async(
+        reference_assets_b64=req.reference_assets_b64,
+        output_dir=OUTPUT_DIR,
+        max_refs=max(1, min(6, int(req.max_refs or 6))),
+    )
+    return {
+        "status": "ok",
+        "input_count": len(req.reference_assets_b64),
+        "output_count": len(prepared),
+        "items": [p.model_dump() for p in prepared],
     }
 
 

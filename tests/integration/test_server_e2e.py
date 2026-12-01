@@ -58,6 +58,8 @@ def test_ui_exposes_new_studio_controls(client):
         "applyLiveShotEvent",
         "shot-mini-steps",
         "rater-comment-box",
+        "autoPreprocessRefsCheckbox",
+        "prepRefsBtn",
     ):
         assert elem_id in html, f"Missing UI element: {elem_id}"
 
@@ -142,3 +144,36 @@ def test_agent_chat_endpoint_mocked(client, monkeypatch):
     assert "session_id" in data
     assert "storyboard plan" in data["reply"]
     assert data["tool_calls"] == [{"agent": "vidgen_orchestrator", "tool": "screenwriter_agent"}]
+
+
+def test_preprocess_references_endpoint_mocked(client, monkeypatch):
+    from app.tools import reference_prep
+
+    async def _fake_prep(reference_assets_b64, output_dir=None, max_refs=6, client=None, event_callback=None):
+        return [
+            reference_prep.PreparedReferenceAsset(
+                original_index=0,
+                action="SPLIT_MULTI_OBJECT",
+                object_label="spokesperson",
+                category="character",
+                reason="Split composite reference.",
+                image_b64=reference_assets_b64[0],
+                preview_url="/output/prep_ref_1_1_spokesperson.png",
+            ),
+            reference_prep.PreparedReferenceAsset(
+                original_index=0,
+                action="SPLIT_MULTI_OBJECT",
+                object_label="serum_bottle",
+                category="product",
+                reason="Split composite reference.",
+                image_b64=reference_assets_b64[0],
+                preview_url="/output/prep_ref_1_2_serum_bottle.png",
+            ),
+        ]
+
+    monkeypatch.setattr(reference_prep, "preprocess_reference_assets_async", _fake_prep)
+    resp = client.post("/api/references/preprocess", json={"reference_assets_b64": ["ZmFrZQ=="], "max_refs": 6})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["output_count"] == 2
+    assert [it["object_label"] for it in data["items"]] == ["spokesperson", "serum_bottle"]
