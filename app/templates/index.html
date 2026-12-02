@@ -185,14 +185,15 @@
               <option value="360p">360p Fast</option>
             </select>
           </div>
-          <div class="p-2.5 rounded-xl bg-[var(--bg)] border border-[var(--card-border)]">
-            <div class="text-[var(--muted)] mb-1">Target Shots</div>
-            <select id="numShotsSelect" class="w-full bg-transparent font-semibold focus:outline-none">
-              <option value="1">1 shot (~10s)</option>
-              <option value="2">2 shots (~20s)</option>
-              <option value="3" selected>3 shots (~30s)</option>
-              <option value="4">4 shots (~40s)</option>
-              <option value="6">6 shots (~60s)</option>
+          <div class="p-2.5 rounded-xl bg-[var(--bg)] border border-[var(--card-border)]" title="Director Agent automatically decides shot count and per-shot durations (4–15s each)">
+            <div class="text-[var(--muted)] mb-1">Overall Video Length</div>
+            <select id="targetDurationSelect" class="w-full bg-transparent font-semibold focus:outline-none">
+              <option value="10">10s (Auto shots)</option>
+              <option value="15">15s (Auto shots)</option>
+              <option value="20">20s (Auto shots)</option>
+              <option value="30" selected>30s (Auto shots)</option>
+              <option value="45">45s (Auto shots)</option>
+              <option value="60">60s (Auto shots)</option>
             </select>
           </div>
           <div class="p-2.5 rounded-xl bg-[var(--bg)] border border-[var(--card-border)]">
@@ -770,7 +771,7 @@
         alert("Please enter your creative brief first.");
         return;
       }
-      const numShots = parseInt(document.getElementById("numShotsSelect").value, 10) || 3;
+      const targetTotalDuration = parseInt(document.getElementById("targetDurationSelect").value, 10) || 30;
       const aspectRatio = document.getElementById("aspectRatioSelect").value;
       const resolution = document.getElementById("resolutionSelect").value;
       const draftMode = document.getElementById("draftModeCheckbox").checked;
@@ -793,7 +794,7 @@
       syncVoiceSelect(ttsVoice);
       enterStudioView();
       setStageProgress(1);
-      setMasterPlaceholder("Launching Auto-Director...", "Preparing references & writing adaptive multi-shot storyboard.");
+      setMasterPlaceholder("Launching Auto-Director...", `Planning ~${targetTotalDuration}s video: Director decides shot count, per-shot lengths & canonical anchors.`);
 
       try {
         const res = await fetch("/api/pipeline/start", {
@@ -801,7 +802,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             prompt,
-            num_shots: numShots,
+            target_total_duration: targetTotalDuration,
             mode: "auto",
             aspect_ratio: aspectRatio,
             resolution,
@@ -927,8 +928,9 @@
           evaluation_criteria: sc.evaluation_criteria || "",
           mode_override: sc.mode_override || "reference",
           mode_rationale: sc.mode_rationale || "",
+          duration_sec: sc.duration_sec || 10,
           asset_ids: Array.isArray(sc.asset_ids) ? sc.asset_ids : [],
-          raw_duration_sec: 10.0,
+          raw_duration_sec: Number(sc.duration_sec || 10.0),
           video_url: null,
           quality_score: null,
           rater_comments: [],
@@ -1488,6 +1490,7 @@
             <div class="flex items-center justify-between gap-1.5 flex-wrap">
               <div class="flex items-center gap-1.5">
                 <span class="font-semibold">Shot #${s.shot_index}</span>
+                <span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--card-border)] text-[var(--fg)] font-mono">${Math.round(Number(s.duration_sec || s.raw_duration_sec || 10))}s</span>
                 <span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--primary)] text-[var(--primary)] font-mono">${escapeHtml(s.mode_override || "reference")}</span>
                 ${s.quality_score != null ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--success)] text-[var(--success)] font-mono">${Number(s.quality_score).toFixed(2)}</span>` : ""}
                 ${usedCount > 0 ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--card-border)] text-[var(--muted)] font-mono">Assets: ${usedCount}</span>` : ""}
@@ -1771,7 +1774,7 @@
               <div class="flex items-center gap-1.5">
                 <span class="font-mono font-bold text-[var(--primary)]">${escapeHtml(c.case_id)}</span>
                 <span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--card-border)] text-[10px]">${escapeHtml(c.category)}</span>
-                <span class="text-[10px] text-[var(--muted)] font-mono">${c.num_shots}s · ${escapeHtml(c.aspect_ratio)} · ${c.ref_count || 0} ref</span>
+                <span class="text-[10px] text-[var(--muted)] font-mono">${c.target_duration || (c.num_shots * 10)}s · ${escapeHtml(c.aspect_ratio)} · ${c.ref_count || 0} ref</span>
               </div>
               <button type="button" onclick="loadBenchmarkCaseIntoBrief('${escapeHtml(c.case_id)}', this)" class="px-2.5 py-1 rounded-md bg-[var(--primary)]/15 border border-[var(--primary)] text-[var(--primary)] hover:bg-[var(--primary)] hover:text-white font-semibold cursor-pointer transition">
                 Load ↑
@@ -1797,12 +1800,12 @@
         if (arSel && (c.aspect_ratio === "16:9" || c.aspect_ratio === "9:16")) arSel.value = c.aspect_ratio;
         const resSel = document.getElementById("resolutionSelect");
         if (resSel && (c.resolution === "720p" || c.resolution === "1080p" || c.resolution === "360p")) resSel.value = c.resolution;
-        const shotSel = document.getElementById("numShotsSelect");
-        if (shotSel) {
-          const validOpts = Array.from(shotSel.options).map(o => parseInt(o.value, 10));
-          const target = c.num_shots || 3;
-          const nearest = validOpts.reduce((prev, curr) => Math.abs(curr - target) < Math.abs(prev - target) ? curr : prev, 3);
-          shotSel.value = String(nearest);
+        const durSel = document.getElementById("targetDurationSelect");
+        if (durSel) {
+          const validOpts = Array.from(durSel.options).map(o => parseInt(o.value, 10));
+          const target = c.target_duration || (c.num_shots * 10) || 30;
+          const nearest = validOpts.reduce((prev, curr) => Math.abs(curr - target) < Math.abs(prev - target) ? curr : prev, 30);
+          durSel.value = String(nearest);
         }
 
         studio.refImagesB64 = refs.map(r => r.image_b64);

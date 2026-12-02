@@ -145,7 +145,8 @@ async def get_or_restore_adk_session(session_id: str) -> Optional[Session]:
 
 class GenerateRequest(BaseModel):
     prompt: str
-    num_shots: Optional[int] = 3
+    num_shots: Optional[int] = None
+    target_total_duration: Optional[int] = None
     mode: Optional[str] = "auto"
     aspect_ratio: Optional[str] = "16:9"
     resolution: Optional[str] = "720p"
@@ -453,7 +454,8 @@ async def start_pipeline_endpoint(req: GenerateRequest):
     if not existing_session:
         initial_state = {
             "original_intent": req.prompt,
-            "num_shots": req.num_shots or 3,
+            "num_shots": req.num_shots or (max(1, min(8, (req.target_total_duration + 9) // 10)) if req.target_total_duration else 3),
+            "target_total_duration": req.target_total_duration,
             "mode": req.mode or "auto",
             "aspect_ratio": req.aspect_ratio or "16:9",
             "resolution": req.resolution or "720p",
@@ -682,6 +684,7 @@ async def run_adk_pipeline_background(adk_session: Session):
             run_id=target_run_id,
             original_intent=prompt,
             num_shots=num_shots,
+            target_total_duration=state_dict.get("target_total_duration"),
             mode=valid_mode,
             aspect_ratio=aspect_ratio or "16:9",
             resolution=resolution or "720p",
@@ -710,8 +713,9 @@ async def run_adk_pipeline_background(adk_session: Session):
                     "evaluation_criteria": s.evaluation_criteria,
                     "mode_override": s.mode_override,
                     "mode_rationale": s.mode_rationale,
+                    "duration_sec": s.duration_sec,
                     "asset_ids": list(s.asset_ids or []),
-                    "raw_duration_sec": s.raw_duration_sec or float(duration or 10),
+                    "raw_duration_sec": s.raw_duration_sec or float(s.duration_sec or duration or 10),
                     "quality_score": s.quality_score,
                     "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
                     "transcript_wer": s.transcript_wer,
@@ -828,8 +832,9 @@ async def run_adk_pipeline_background(adk_session: Session):
                     "evaluation_criteria": s.evaluation_criteria,
                     "mode_override": s.mode_override,
                     "mode_rationale": s.mode_rationale,
+                    "duration_sec": s.duration_sec,
                     "asset_ids": list(s.asset_ids or []),
-                    "raw_duration_sec": s.raw_duration_sec or float(duration or 10),
+                    "raw_duration_sec": s.raw_duration_sec or float(s.duration_sec or duration or 10),
                     "quality_score": s.quality_score,
                     "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
                     "transcript_wer": s.transcript_wer,

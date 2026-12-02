@@ -53,6 +53,7 @@ class VideoShot(BaseModel):
     evaluation_criteria: Optional[str] = None
     mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend", "tpvg_tts"]] = None
     mode_rationale: Optional[str] = None
+    duration_sec: int = Field(default=10, ge=4, le=15)
     asset_ids: List[str] = Field(default_factory=list)
     video_path: Optional[str] = None
     draft_video_path: Optional[str] = None
@@ -73,6 +74,7 @@ class StoryboardEntry(BaseModel):
     evaluation_criteria: Optional[str] = None
     mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend", "tpvg_tts"]] = None
     mode_rationale: Optional[str] = None
+    duration_sec: int = Field(default=10, ge=4, le=15)
     asset_ids: List[str] = Field(default_factory=list)
     visual_elements: List[str] = Field(default_factory=list)
 
@@ -80,6 +82,7 @@ class StoryboardEntry(BaseModel):
 class PipelineState(BaseModel):
     original_intent: str
     num_shots: int = Field(default=3, ge=1, le=10)
+    target_total_duration: Optional[int] = Field(default=None, ge=5, le=120)
     mode: Literal["auto", "reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts"] = "auto"
     aspect_ratio: str = "16:9"
     resolution: str = "720p"

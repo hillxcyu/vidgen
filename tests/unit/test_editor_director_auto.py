@@ -369,3 +369,39 @@ def test_edl_apply_recovers_missing_local_shot_from_gcs_by_run_id(tmp_path):
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "ok"
     assert (empty_output_dir / "shot_1.mp4").exists()
+
+
+@pytest.mark.asyncio
+async def test_director_decides_shot_count_and_per_shot_durations(tmp_path):
+    """When target_total_duration is provided, Director decides shot count and variable per-shot durations."""
+    from app.agents.pipeline import run_pre_production_async
+    from app.fast_api_app import app
+
+    html = TestClient(app).get("/").text
+    assert 'id="targetDurationSelect"' in html
+    assert 'id="numShotsSelect"' not in html
+
+    state = PipelineState(
+        original_intent="30s luxury serum commercial",
+        target_total_duration=30,
+        mode="auto",
+    )
+    sb_json = json.dumps([
+        {"scene_number": 1, "duration_sec": 6, "description": "Hook", "camera_angle": "wide", "mode_override": "reference"},
+        {"scene_number": 2, "duration_sec": 8, "description": "Macro drop", "camera_angle": "macro", "mode_override": "reference"},
+        {"scene_number": 3, "duration_sec": 10, "description": "Spokesperson beat", "camera_angle": "medium", "mode_override": "reference"},
+        {"scene_number": 4, "duration_sec": 6, "description": "Hero close", "camera_angle": "close-up", "mode_override": "reference"},
+    ])
+
+    async def _fake_adk(agent, prompt, **kwargs):
+        if "StoryboarderAgent" in prompt:
+            return sb_json
+        return "Screenplay draft"
+
+    with patch("app.agents.pipeline.run_adk_agent", side_effect=_fake_adk), \
+         patch("app.agents.pipeline.plan_and_generate_shot_assets_async", return_value=[]):
+        out = await run_pre_production_async(state=state, output_dir=str(tmp_path), client=MagicMock())
+
+    assert out.num_shots == 4
+    assert [s.duration_sec for s in out.shots] == [6, 8, 10, 6]
+    assert sum(s.duration_sec for s in out.shots) == 30

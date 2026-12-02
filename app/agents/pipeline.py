@@ -1208,10 +1208,25 @@ async def run_pre_production_async(
             "\nREFERENCE-TO-VIDEO SCENE-1 RULE: A studio-white subject/product reference image is provided. Scene 1 (and all scenes) MUST open immediately on Frame 0 inside a rich physical environment—NEVER describe, open on, or transition/dissolve out of a white studio backdrop."
             if state.reference_assets_b64 else ""
         )
-        screenplay_prompt = (
-            f"User request: '{state.original_intent}'. Mode: {state.mode}.{transcript_ctx}{extend_mode_ctx}{hybrid_mode_ctx}{r2v_anchor_ctx}\n"
-            f"Write a concise {state.num_shots}-scene screenplay breakdown describing visual motifs, camera directions, character actions, and dialogue distribution (<= 12 spoken words per 10s scene)."
-        )
+        if state.target_total_duration:
+            target_len = int(state.target_total_duration)
+            pacing_ctx = (
+                f"\nDIRECTOR PACING & SHOT DURATION RULE: The user requested an overall video length of ~{target_len} seconds. "
+                "YOU decide the optimal number of shots (between 1 and 8) AND each shot's individual `duration_sec` "
+                "(integer between 4 and 15 seconds: e.g. 5–6s for punchy hooks/inserts, 8–12s for dialogue/action beats, up to 15s for continuous takes) "
+                f"so the sum of all shots' `duration_sec` is close to {target_len} seconds."
+            )
+            screenplay_prompt = (
+                f"User request: '{state.original_intent}'. Target total video length: {target_len}s. Mode: {state.mode}.{transcript_ctx}{extend_mode_ctx}{hybrid_mode_ctx}{r2v_anchor_ctx}{pacing_ctx}\n"
+                "Write a concise multi-shot screenplay breakdown deciding the ideal number of shots and duration (4–15s each) to hit the target total length, "
+                "describing visual motifs, camera directions, character actions, and dialogue distribution."
+            )
+        else:
+            pacing_ctx = ""
+            screenplay_prompt = (
+                f"User request: '{state.original_intent}'. Mode: {state.mode}.{transcript_ctx}{extend_mode_ctx}{hybrid_mode_ctx}{r2v_anchor_ctx}\n"
+                f"Write a concise {state.num_shots}-scene screenplay breakdown describing visual motifs, camera directions, character actions, and dialogue distribution (<= 12 spoken words per 10s scene)."
+            )
         try:
             screenplay_text = await run_adk_agent(screenwriter, screenplay_prompt, client=client)
         except Exception:
@@ -1249,12 +1264,29 @@ async def run_pre_production_async(
                     if state.mode == "hybrid" else ""
                 )
             )
+            if state.target_total_duration:
+                sb_header = (
+                    f"You are the StoryboarderAgent. Convert the following screenplay into a structured multi-shot storyboard "
+                    f"(1 to 8 scenes) whose individual 'duration_sec' values (each integer 4 to 15 seconds) sum to approximately {int(state.target_total_duration)} seconds.\n\n"
+                )
+                sb_return_line = (
+                    f"Return ONLY a JSON list of scenes (typically 1 to 8 items), where each item has keys: "
+                    f"'scene_number' (int 1 to N), 'duration_sec' (int 4 to 15), 'description' (str), 'camera_angle' (str), 'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
+                )
+            else:
+                sb_header = (
+                    f"You are the StoryboarderAgent. Convert the following screenplay into a structured {state.num_shots}-scene video storyboard with custom quality evaluation criteria for each scene.\n\n"
+                )
+                sb_return_line = (
+                    f"Return ONLY a JSON list of {state.num_shots} items, where each item has keys: "
+                    f"'scene_number' (int 1 to N), 'duration_sec' (int 4 to 15, default {int(state.duration or 10)}), 'description' (str), 'camera_angle' (str), 'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
+                )
+
             storyboard_prompt = (
-                f"You are the StoryboarderAgent. Convert the following screenplay into a structured {state.num_shots}-scene video storyboard with custom quality evaluation criteria for each scene.\n\n"
-                f"SCREENPLAY:\n{screenplay_text}{transcript_ctx}{extend_mode_ctx}{hybrid_mode_ctx}{r2v_anchor_ctx}\n\n"
-                "CRITICAL TRANSCRIPT SEGMENTATION RULE: If a Voice Transcript is provided, split it chronologically across the scenes (<= 12 words per scene) in 'spoken_dialogue' so speech never cuts off at 10s boundaries.\n"
-                f"Return ONLY a JSON list of {state.num_shots} items, where each item has keys: "
-                f"'scene_number' (int 1 to N), 'description' (str), 'camera_angle' (str), 'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
+                f"{sb_header}"
+                f"SCREENPLAY:\n{screenplay_text}{transcript_ctx}{extend_mode_ctx}{hybrid_mode_ctx}{r2v_anchor_ctx}{pacing_ctx}\n\n"
+                "CRITICAL TRANSCRIPT SEGMENTATION RULE: If a Voice Transcript is provided, split it chronologically across the scenes so spoken lines finish cleanly inside each shot's duration.\n"
+                f"{sb_return_line}"
             )
             text = await run_adk_agent(storyboarder, storyboard_prompt, client=client)
             if text.startswith("```"):
@@ -1263,8 +1295,9 @@ async def run_pre_production_async(
                 text = text[4:].strip()
 
             raw_storyboard = json.loads(text)
+            max_scenes = 10 if state.target_total_duration else state.num_shots
             parsed_entries: List[StoryboardEntry] = []
-            for idx, item in enumerate(raw_storyboard[:state.num_shots]):
+            for idx, item in enumerate(raw_storyboard[:max_scenes]):
                 raw_override = item.get("mode_override")
                 valid_override = (
                     raw_override
@@ -1272,9 +1305,6 @@ async def run_pre_production_async(
                     else None
                 )
                 if state.mode == "auto":
-                    # Auto-Director policy: R2V ('reference' / 'tpvg_tts') for almost all shots;
-                    # 'video_extend' ONLY when explicitly continuing a >15s unbroken take (never on shot 0);
-                    # NEVER 'i2v_chaining' on initial generation (reserved for shot editing with known prev/next frames).
                     if valid_override == "i2v_chaining" or (valid_override == "video_extend" and idx == 0):
                         valid_override = None
                     if valid_override is None:
@@ -1282,9 +1312,14 @@ async def run_pre_production_async(
                         valid_override = "tpvg_tts" if (has_sp and state.voice_transcript) else "reference"
                 elif state.mode == "hybrid" and valid_override is None:
                     valid_override = "reference" if idx == 0 else "video_extend"
+                try:
+                    raw_dur_val = int(round(float(item.get("duration_sec", state.duration or 10))))
+                except (TypeError, ValueError):
+                    raw_dur_val = int(state.duration or 10)
+                clamped_dur = max(4, min(15, raw_dur_val))
                 parsed_entries.append(
                     StoryboardEntry(
-                        scene_number=item.get("scene_number", idx + 1),
+                        scene_number=idx + 1,
                         description=item.get("description", f"Scene {idx + 1}"),
                         camera_angle=item.get("camera_angle", "medium"),
                         spoken_dialogue=item.get("spoken_dialogue"),
@@ -1294,11 +1329,22 @@ async def run_pre_production_async(
                         ),
                         mode_override=valid_override,
                         mode_rationale=item.get("mode_rationale"),
+                        duration_sec=clamped_dur,
                     )
                 )
             state.storyboard = parsed_entries
+            if state.target_total_duration and state.storyboard:
+                state.num_shots = len(state.storyboard)
         except Exception:
             angles = ["wide", "medium", "close-up", "low-angle", "tracking", "crane", "macro"]
+            if state.target_total_duration:
+                t_len = max(5, int(state.target_total_duration))
+                fallback_n = max(1, min(8, (t_len + 9) // 10))
+                base_d = max(4, min(15, round(t_len / fallback_n)))
+                state.num_shots = fallback_n
+            else:
+                fallback_n = state.num_shots
+                base_d = max(4, min(15, int(state.duration or 10)))
             state.storyboard = [
                 StoryboardEntry(
                     scene_number=i + 1,
@@ -1315,8 +1361,9 @@ async def run_pre_production_async(
                         if state.mode == "auto"
                         else (("Establish anchor identity" if i == 0 else "Maintain continuous motion") if state.mode == "hybrid" else None)
                     ),
+                    duration_sec=base_d,
                 )
-                for i in range(state.num_shots)
+                for i in range(fallback_n)
             ]
 
     # Plan ahead & generate canonical identity anchors via Nano Banana (reusing existing anchors across shots)
@@ -1390,6 +1437,8 @@ async def run_pre_production_async(
             evaluation_criteria=sb.evaluation_criteria,
             mode_override=sb.mode_override,
             mode_rationale=sb.mode_rationale,
+            duration_sec=max(4, min(15, int(sb.duration_sec or state.duration or 10))),
+            raw_duration_sec=float(max(4, min(15, int(sb.duration_sec or state.duration or 10)))),
             asset_ids=list(sb.asset_ids or []),
         )
         for idx, sb in enumerate(state.storyboard)
@@ -1620,6 +1669,7 @@ async def _execute_single_shot(
             })
 
         active_tail_b64 = prev_video_tail_b64 if is_extend_shot else None
+        shot_duration = max(4, min(15, int(shot.duration_sec or state.duration or 10)))
         try:
             video_bytes = await asyncio.to_thread(
                 generate_omni_clip,
@@ -1632,7 +1682,7 @@ async def _execute_single_shot(
                 voice_transcript=shot.spoken_dialogue,
                 aspect_ratio=state.aspect_ratio,
                 resolution=render_resolution,
-                duration=state.duration,
+                duration=shot_duration,
                 client=client,
             )
         except Exception as gen_err:
@@ -1655,7 +1705,7 @@ async def _execute_single_shot(
                     voice_transcript=shot.spoken_dialogue,
                     aspect_ratio=state.aspect_ratio,
                     resolution=render_resolution,
-                    duration=state.duration,
+                    duration=shot_duration,
                     client=client,
                 )
             else:
@@ -1666,7 +1716,7 @@ async def _execute_single_shot(
                 trim_video_prefix,
                 video_bytes,
                 prev_video_tail_sec,
-                float(state.duration),
+                float(shot_duration),
                 prev_last_frame_b64,
             )
 
