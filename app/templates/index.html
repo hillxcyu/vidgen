@@ -1063,7 +1063,7 @@
           const prev = studio.shots.find(p => p.shot_index === (s.shot_index || i + 1));
           return {
             shot_index: s.shot_index || i + 1,
-            screenwriting: prev?.screenwriting || s.prompt || "",
+            screenwriting: s.screenwriting || prev?.screenwriting || s.prompt || "",
             prompt: s.prompt || prev?.prompt || "",
             spoken_dialogue: s.spoken_dialogue || null,
             evaluation_criteria: s.evaluation_criteria || "",

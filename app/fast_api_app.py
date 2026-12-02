@@ -749,6 +749,7 @@ async def run_adk_pipeline_background(adk_session: Session):
                 {
                     "shot_index": s.shot_index,
                     "prompt": s.prompt,
+                    "screenwriting": s.screenwriting or s.prompt,
                     "spoken_dialogue": s.spoken_dialogue,
                     "evaluation_criteria": s.evaluation_criteria,
                     "mode_override": s.mode_override,
@@ -868,6 +869,7 @@ async def run_adk_pipeline_background(adk_session: Session):
                 {
                     "shot_index": s.shot_index,
                     "prompt": s.prompt,
+                    "screenwriting": s.screenwriting or s.prompt,
                     "spoken_dialogue": s.spoken_dialogue,
                     "evaluation_criteria": s.evaluation_criteria,
                     "mode_override": s.mode_override,
@@ -1151,6 +1153,7 @@ async def run_shot_regenerate_background(adk_session: Session):
                 {
                     "shot_index": s.shot_index,
                     "prompt": s.prompt,
+                    "screenwriting": s.screenwriting or s.prompt,
                     "spoken_dialogue": s.spoken_dialogue,
                     "evaluation_criteria": s.evaluation_criteria,
                     "mode_override": s.mode_override,
@@ -1827,6 +1830,7 @@ async def resume_pipeline_endpoint(req: ResumePipelineRequest):
                 {
                     "shot_index": s.shot_index,
                     "prompt": s.prompt,
+                    "screenwriting": s.screenwriting or s.prompt,
                     "spoken_dialogue": s.spoken_dialogue,
                     "mode_override": s.mode_override,
                     "mode_rationale": s.mode_rationale,

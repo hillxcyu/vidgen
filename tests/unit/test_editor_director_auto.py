@@ -395,7 +395,7 @@ async def test_director_decides_shot_count_and_per_shot_durations(tmp_path):
 
     async def _fake_adk(agent, prompt, **kwargs):
         if "StoryboarderAgent" in prompt:
-            return sb_json
+            return f"Here is your structured storyboard:\n```json\n{sb_json}\n```\nReady for production!"
         return "Screenplay draft"
 
     with patch("app.agents.pipeline.run_adk_agent", side_effect=_fake_adk), \
@@ -405,6 +405,9 @@ async def test_director_decides_shot_count_and_per_shot_durations(tmp_path):
     assert out.num_shots == 4
     assert [s.duration_sec for s in out.shots] == [6, 8, 10, 6]
     assert sum(s.duration_sec for s in out.shots) == 30
+    assert out.shots[0].screenwriting == "wide shot: Hook"
+    assert out.shots[1].screenwriting == "macro shot: Macro drop"
+    assert out.shots[0].screenwriting != out.shots[1].screenwriting
 
 
 def _make_dummy_wav(path: str, seconds: float = 2.0, rate: int = 24000, channels: int = 1) -> str:

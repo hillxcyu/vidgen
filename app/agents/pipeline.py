@@ -1289,12 +1289,28 @@ async def run_pre_production_async(
                 f"{sb_return_line}"
             )
             text = await run_adk_agent(storyboarder, storyboard_prompt, client=client)
-            if text.startswith("```"):
-                text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            if text.startswith("json"):
-                text = text[4:].strip()
+            raw_json_str = (text or "").strip()
+            fence_match = re.search(r"```(?:json)?\s*(\[.*?\]|\{.*?\})\s*```", raw_json_str, re.DOTALL | re.IGNORECASE)
+            if fence_match:
+                raw_json_str = fence_match.group(1).strip()
+            else:
+                arr_start = raw_json_str.find("[")
+                arr_end = raw_json_str.rfind("]")
+                if arr_start != -1 and arr_end > arr_start:
+                    raw_json_str = raw_json_str[arr_start : arr_end + 1].strip()
 
-            raw_storyboard = json.loads(text)
+            parsed_json = json.loads(raw_json_str)
+            if isinstance(parsed_json, dict):
+                raw_storyboard = (
+                    parsed_json.get("scenes")
+                    or parsed_json.get("storyboard")
+                    or parsed_json.get("shots")
+                    or []
+                )
+            else:
+                raw_storyboard = parsed_json
+            if not isinstance(raw_storyboard, list) or not raw_storyboard:
+                raise ValueError("Storyboarder returned empty or non-list JSON.")
             max_scenes = 10 if state.target_total_duration else state.num_shots
             parsed_entries: List[StoryboardEntry] = []
             for idx, item in enumerate(raw_storyboard[:max_scenes]):
@@ -1335,7 +1351,8 @@ async def run_pre_production_async(
             state.storyboard = parsed_entries
             if state.target_total_duration and state.storyboard:
                 state.num_shots = len(state.storyboard)
-        except Exception:
+        except Exception as sb_parse_err:
+            print(f"[Storyboarder Parse Fallback]: {sb_parse_err}")
             angles = ["wide", "medium", "close-up", "low-angle", "tracking", "crane", "macro"]
             if state.target_total_duration:
                 t_len = max(5, int(state.target_total_duration))
@@ -1433,6 +1450,7 @@ async def run_pre_production_async(
         VideoShot(
             shot_index=sb.scene_number,
             prompt=f"{sb.camera_angle} shot: {sb.description}",
+            screenwriting=f"{sb.camera_angle} shot: {sb.description}",
             spoken_dialogue=sb.spoken_dialogue if has_sb_dialogue else fallback_dialogues[idx],
             evaluation_criteria=sb.evaluation_criteria,
             mode_override=sb.mode_override,

@@ -49,6 +49,7 @@ class ReferenceAsset(BaseModel):
 class VideoShot(BaseModel):
     shot_index: int
     prompt: str
+    screenwriting: Optional[str] = None
     spoken_dialogue: Optional[str] = None
     evaluation_criteria: Optional[str] = None
     mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend", "tpvg_tts"]] = None
