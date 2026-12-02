@@ -1,12 +1,15 @@
 # Copyright 2026 Author:Hill YU(xcyu@)
 """End-to-end standalone ADK-free multi-shot video orchestration CLI (`vidgen-long-video`).
 
-Executes pre-production storyboarding (`gemini-3.8-flash`), multi-shot video synthesis
-(`gemini-omni-1.2-flash` across Mode A parallel R2V, Mode B `<FIRST_FRAME>` I2V chaining,
-Mode C `5.0s` audio-intact `video_extend`, and Mode D per-shot `hybrid`), OpenCV continuity
-guards, Auto-Rater v2 (`gemini-3.8-flash` with `MediaProcessing.AGENTIC` & Best-of-K retries),
-80ms FFMPEG `xfade`/`acrossfade` stitching, and Post-Stitch Master Seam Critic auditing,
-writing all artifacts and `run_manifest.json` strictly to a local output directory.
+Executes pre-production storyboarding (`gemini-4-hydrogen`), Project Style Bible & Pre-Prod
+Greenlight Gate, Canonical Nano Banana 2.1 Location Plates & 180-deg Script Supervisor blocking,
+multi-shot video synthesis (`gemini-omni-1.2-flash` across R2V, `<FIRST_FRAME>` I2V chaining,
+`5.0s` audio-intact `video_extend`, `hybrid`, and `tpvg_tts` with allowlist auto-fallback),
+non-destructive Per-Shot Take Bin ("Dailies"), Offline 360p -> Online 1080p Conform,
+Auto-Rater v2 (`gemini-4-hydrogen` with `MediaProcessing.AGENTIC`), DI Color-Match & Film Grain,
+J-cut / L-cut EDL stitching, 3-stem `-14 LUFS` audio mastering (TTS + Ambience + Lyria `lyria-002`),
+and Post-Stitch Master Seam Critic auditing, writing all artifacts and `run_manifest.json`
+strictly to a local output directory.
 """
 # /// script
 # requires-python = ">=3.10"
@@ -22,21 +25,25 @@ import argparse
 import asyncio
 import base64
 from datetime import datetime, timezone
+import inspect
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import time
 from typing import Any, Dict, List, Optional
 
 from google import genai
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import media_ops  # noqa: E402
+import omni_direct  # noqa: E402
 from media_ops import (  # noqa: E402
     build_contact_sheet,
     detect_r2v_first_frame_lock,
@@ -74,6 +81,35 @@ from omni_direct import (  # noqa: E402
 )
 
 
+class ShotSpec(StoryboardEntrySpec):
+    """Extended storyboard shot specification with Script Supervisor & J/L-cut continuity metadata."""
+
+    screen_direction: Optional[str] = Field(
+        default=None,
+        description="180-degree rule / eyeline & movement blocking (e.g. 'moving left-to-right, facing camera-right').",
+    )
+    lighting_lens_note: Optional[str] = Field(
+        default=None,
+        description="Lighting direction, color temperature, and lens continuity note (e.g. 'warm golden key frame-left, 35mm shallow DOF').",
+    )
+    location_id: Optional[str] = Field(
+        default=None,
+        description="Snake_case recurring location slug for canonical Nano Banana environment plate reuse.",
+    )
+    audio_offset_sec: float = Field(
+        default=0.0,
+        description="J-cut (< 0) / L-cut (> 0) EDL audio offset in seconds (-1.5 to +1.5).",
+    )
+    asset_ids: List[str] = Field(default_factory=list, description="Optional assigned canonical asset/plate IDs.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_storyboard_entry(cls, data: Any) -> Any:
+        if isinstance(data, StoryboardEntrySpec) and not isinstance(data, ShotSpec):
+            return data.model_dump()
+        return data
+
+
 class ShotRecord(BaseModel):
     shot_index: int
     effective_mode: str
@@ -84,6 +120,12 @@ class ShotRecord(BaseModel):
     audio_mode: Optional[str] = None
     tts_audio_path: Optional[str] = None
     tts_duration_sec: Optional[float] = None
+    screen_direction: Optional[str] = None
+    lighting_lens_note: Optional[str] = None
+    location_id: Optional[str] = None
+    takes: List[Dict[str, Any]] = Field(default_factory=list)
+    active_take_id: Optional[str] = None
+    audio_offset_sec: float = 0.0
     attempts_used: int = 0
     quality_score: Optional[float] = None
     verdict: str = "PENDING"
@@ -120,6 +162,8 @@ class SceneSpec(BaseModel):
         default=None,
         description="Optional default per-shot duration in seconds for shots in this scene (overrides CLI --duration when shot.duration_sec is unset).",
     )
+    style_bible: Optional[str] = Field(default=None, description="Optional scene/project locked visual style directive.")
+    location_id: Optional[str] = Field(default=None, description="Optional canonical location_id for this scene.")
     reference_paths: List[str] = Field(default_factory=list, description="Per-scene reference images (e.g., [hero_anchor.png, scene_plate.png]).")
     scene_plate_prompt: Optional[str] = Field(
         default=None,
@@ -133,7 +177,7 @@ class SceneSpec(BaseModel):
         default=None,
         description="Optional prompt to synthesize a grounded 16:9 closing keyframe if the final shot requires <FIRST_FRAME>+<LAST_FRAME> interpolation.",
     )
-    shots: List[StoryboardEntrySpec] = Field(default_factory=list)
+    shots: List[ShotSpec] = Field(default_factory=list)
 
 
 class WorkflowManifest(BaseModel):
@@ -141,6 +185,8 @@ class WorkflowManifest(BaseModel):
     original_intent: str
     mode: str
     num_shots: int
+    status: str = "completed"
+    style_bible: Optional[str] = None
     duration_per_shot_sec: int = 10
     aspect_ratio: str = "16:9"
     resolution: str = "720p"
@@ -156,6 +202,19 @@ class WorkflowManifest(BaseModel):
     stitch_and_seam_audit_sec: float = 0.0
     output_dir: str
     reference_anchor_path: Optional[str] = None
+    location_plates: Dict[str, str] = Field(default_factory=dict)
+    storyboard_specs: List[Dict[str, Any]] = Field(default_factory=list)
+    edl: List[Dict[str, Any]] = Field(default_factory=list)
+    enable_color_match: bool = True
+    film_grain: float = 0.0
+    enable_lyria_music: bool = False
+    music_prompt: Optional[str] = None
+    music_wav_path: Optional[str] = None
+    voiceover_wav_path: Optional[str] = None
+    dialogue_gain: float = 1.0
+    ambience_gain: float = 0.85
+    music_gain: float = 0.35
+    normalize_lufs: bool = True
     tts_model: Optional[str] = None
     tts_voice: Optional[str] = None
     qa_contact_sheet_path: Optional[str] = None
@@ -166,6 +225,9 @@ class WorkflowManifest(BaseModel):
     shots: List[ShotRecord] = Field(default_factory=list)
     interpolation_repairs: List[InterpolationRepairRecord] = Field(default_factory=list)
     master_seam_report: Optional[Dict[str, Any]] = None
+
+
+ProjectManifest = WorkflowManifest
 
 
 class SceneManifestRecord(BaseModel):
@@ -190,6 +252,8 @@ class MultiSceneWorkflowManifest(BaseModel):
     original_intent: str
     num_scenes: int
     total_shots: int
+    status: str = "completed"
+    style_bible: Optional[str] = None
     duration_per_shot_sec: int = 10
     aspect_ratio: str = "16:9"
     resolution: str = "720p"
@@ -204,6 +268,16 @@ class MultiSceneWorkflowManifest(BaseModel):
     sum_scene_upscale_sec: float = 0.0
     master_stitch_and_seam_audit_sec: float = 0.0
     output_dir: str
+    location_plates: Dict[str, str] = Field(default_factory=dict)
+    enable_color_match: bool = True
+    film_grain: float = 0.0
+    enable_lyria_music: bool = False
+    music_prompt: Optional[str] = None
+    music_wav_path: Optional[str] = None
+    dialogue_gain: float = 1.0
+    ambience_gain: float = 0.85
+    music_gain: float = 0.35
+    normalize_lufs: bool = True
     tts_model: Optional[str] = None
     tts_voice: Optional[str] = None
     qa_contact_sheet_path: Optional[str] = None
@@ -346,6 +420,330 @@ def _resolve_effective_shot_mode(
     return raw
 
 
+def _ensure_style_bible_in_prompt(prompt: str, style_bible: Optional[str]) -> str:
+    """Guarantees the project's locked visual style directive is present in every shot and plate prompt."""
+    if not style_bible or not str(style_bible).strip():
+        return prompt
+    sb = str(style_bible).strip().rstrip(".")
+    p = (prompt or "").strip()
+    if not p:
+        return sb + "."
+    stop = {
+        "with", "from", "that", "this", "every", "shot", "must",
+        "style", "visual", "render", "look", "film", "lighting", "color", "palette",
+    }
+    tokens = [t for t in re.findall(r"[a-z0-9]{4,}", sb.lower()) if t not in stop]
+    p_low = p.lower()
+    if tokens:
+        matched = sum(1 for t in set(tokens) if t in p_low)
+        if matched >= max(2, int(len(set(tokens)) * 0.55)):
+            return p
+    elif sb.lower() in p_low:
+        return p
+    return f"{sb}. {p}"
+
+
+def _apply_director_continuity_directives(
+    prompt: str,
+    style_bible: Optional[str] = None,
+    screen_direction: Optional[str] = None,
+    lighting_lens_note: Optional[str] = None,
+) -> str:
+    """Enforces Project Style Bible, 180-deg screen direction, and lighting/lens continuity on a prompt."""
+    out = (prompt or "").strip()
+    if screen_direction and str(screen_direction).strip():
+        sd = str(screen_direction).strip()
+        if sd.lower() not in out.lower():
+            out = f"{out} Screen blocking (180-deg axis): {sd}."
+    if lighting_lens_note and str(lighting_lens_note).strip():
+        ll = str(lighting_lens_note).strip()
+        if ll.lower() not in out.lower():
+            out = f"{out} Lighting & lens continuity: {ll}."
+    return _ensure_style_bible_in_prompt(out, style_bible)
+
+
+def _tpvg_audio_allowed(explicit_tpvg_mode: bool = False) -> bool:
+    """Checks TPVG audio-reference availability with automatic fallback if backend rejected audio."""
+    if bool(getattr(omni_direct, "_TPVG_AUDIO_UNSUPPORTED", False)):
+        return False
+    if explicit_tpvg_mode:
+        return True
+    avail_fn = getattr(omni_direct, "is_tpvg_audio_available", None)
+    if callable(avail_fn):
+        return bool(avail_fn())
+    return True
+
+
+def _call_generate_reference_image(
+    prompt: str,
+    reference_images_b64: Optional[List[str]] = None,
+    aspect_ratio: str = "16:9",
+    style_bible: Optional[str] = None,
+    client: Optional[genai.Client] = None,
+) -> bytes:
+    """Calls `generate_reference_image_direct`, injecting `style_bible` safely across branch versions."""
+    styled_prompt = _ensure_style_bible_in_prompt(prompt, style_bible)
+    kwargs: Dict[str, Any] = {
+        "prompt": styled_prompt,
+        "reference_images_b64": reference_images_b64,
+        "aspect_ratio": aspect_ratio,
+        "client": client,
+    }
+    try:
+        sig = inspect.signature(generate_reference_image_direct)
+        if "style_bible" in sig.parameters and style_bible:
+            kwargs["style_bible"] = style_bible
+    except (TypeError, ValueError):
+        pass
+    return generate_reference_image_direct(**kwargs)
+
+
+async def _call_optimize_shot_prompt(
+    raw_prompt: str,
+    feedback: Optional[str] = None,
+    voice_transcript: Optional[str] = None,
+    is_extend_shot: bool = False,
+    is_r2v_shot: bool = False,
+    duration_sec: int = 10,
+    vision_profile: Optional[VisionProfileSpec] = None,
+    shot_spec: Optional[StoryboardEntrySpec] = None,
+    detected_issues: Optional[List[str]] = None,
+    style_bible: Optional[str] = None,
+    screen_direction: Optional[str] = None,
+    lighting_lens_note: Optional[str] = None,
+    client: Optional[genai.Client] = None,
+) -> str:
+    """Calls `optimize_shot_prompt_direct` and enforces Style Bible + Script Supervisor continuity."""
+    continuity_notes: List[str] = []
+    if style_bible and str(style_bible).strip():
+        continuity_notes.append(f"LOCKED STYLE BIBLE: {style_bible.strip()}")
+    if screen_direction and str(screen_direction).strip():
+        continuity_notes.append(f"180-deg screen direction: {screen_direction.strip()}")
+    if lighting_lens_note and str(lighting_lens_note).strip():
+        continuity_notes.append(f"Lighting/lens continuity: {lighting_lens_note.strip()}")
+
+    merged_feedback = feedback
+    if continuity_notes:
+        notes_str = " | ".join(continuity_notes)
+        merged_feedback = f"{notes_str}. {feedback}".strip() if feedback else notes_str
+
+    kwargs: Dict[str, Any] = {
+        "raw_prompt": raw_prompt,
+        "feedback": merged_feedback,
+        "voice_transcript": voice_transcript,
+        "is_extend_shot": is_extend_shot,
+        "is_r2v_shot": is_r2v_shot,
+        "duration_sec": duration_sec,
+        "vision_profile": vision_profile,
+        "shot_spec": shot_spec,
+        "detected_issues": detected_issues,
+        "client": client,
+    }
+    try:
+        sig = inspect.signature(optimize_shot_prompt_direct)
+        if "style_bible" in sig.parameters:
+            kwargs["style_bible"] = style_bible
+        if "screen_direction" in sig.parameters:
+            kwargs["screen_direction"] = screen_direction
+        if "lighting_lens_note" in sig.parameters:
+            kwargs["lighting_lens_note"] = lighting_lens_note
+    except (TypeError, ValueError):
+        pass
+
+    opt_prompt = await optimize_shot_prompt_direct(**kwargs)
+    return _apply_director_continuity_directives(
+        opt_prompt,
+        style_bible=style_bible,
+        screen_direction=screen_direction,
+        lighting_lens_note=lighting_lens_note,
+    )
+
+
+async def _prepare_location_plates_async(
+    specs: List[StoryboardEntrySpec],
+    output_dir: str,
+    aspect_ratio: str = "16:9",
+    style_bible: Optional[str] = None,
+    existing_plates: Optional[Dict[str, str]] = None,
+    generate_all_locations: bool = False,
+    client: Optional[genai.Client] = None,
+) -> Dict[str, str]:
+    """Generates 1 canonical Nano Banana environment plate per recurring `location_id` (2+ shots, or all on pre-prod gate)."""
+    plates: Dict[str, str] = {
+        k: v for k, v in (existing_plates or {}).items() if v and os.path.exists(v)
+    }
+    loc_counts: Dict[str, int] = {}
+    loc_descriptions: Dict[str, str] = {}
+    for sp in specs:
+        loc = getattr(sp, "location_id", None)
+        if isinstance(loc, str) and loc.strip():
+            norm_loc = re.sub(r"[^a-z0-9_]+", "_", loc.strip().lower()).strip("_")
+            if norm_loc:
+                loc_counts[norm_loc] = loc_counts.get(norm_loc, 0) + 1
+                if norm_loc not in loc_descriptions:
+                    ll = getattr(sp, "lighting_lens_note", None)
+                    ll_str = f" Lighting/lens look: {ll}." if ll else ""
+                    loc_descriptions[norm_loc] = (
+                        f"Clean cinematic location reference plate for '{norm_loc.replace('_', ' ')}': "
+                        f"{sp.description}.{ll_str} Zero people or characters in frame, zero text overlays, "
+                        "cohesive architecture and lighting, full edge-to-edge composition."
+                    )
+
+    min_count = 1 if generate_all_locations else 2
+    for loc_id, count in loc_counts.items():
+        if count < min_count:
+            continue
+        if loc_id in plates and os.path.exists(plates[loc_id]):
+            continue
+        plate_path = os.path.join(output_dir, f"location_{loc_id}.png")
+        if os.path.exists(plate_path) and os.path.getsize(plate_path) > 0:
+            plates[loc_id] = os.path.abspath(plate_path)
+            continue
+        img_bytes = await asyncio.to_thread(
+            _call_generate_reference_image,
+            prompt=loc_descriptions[loc_id],
+            reference_images_b64=None,
+            aspect_ratio=aspect_ratio,
+            style_bible=style_bible,
+            client=client,
+        )
+        Path(plate_path).write_bytes(img_bytes)
+        plates[loc_id] = os.path.abspath(plate_path)
+    return plates
+
+
+def _build_default_edl_from_records(
+    records: List[ShotRecord],
+    crossfade_seconds: float = 0.08,
+) -> List[Dict[str, Any]]:
+    """Builds a 1:1 EDL list preserving each shot's `audio_offset_sec` for J-cut/L-cut stitching."""
+    items: List[Dict[str, Any]] = []
+    for idx, rec in enumerate(records):
+        is_last = idx == len(records) - 1
+        raw_dur = get_video_duration(rec.video_path) if (rec.video_path and os.path.exists(rec.video_path)) else 0.0
+        dur = max(0.5, raw_dur if raw_dur > 0.25 else float(rec.duration_sec or 10.0))
+        items.append({
+            "shot_index": rec.shot_index,
+            "order": idx + 1,
+            "trim_start_sec": 0.0,
+            "trim_end_sec": round(dur, 3),
+            "raw_duration_sec": round(dur, 3),
+            "transition_out": "none" if is_last else ("crossfade_80ms" if crossfade_seconds > 0.0 else "hard_cut"),
+            "audio_offset_sec": 0.0 if is_last else float(getattr(rec, "audio_offset_sec", 0.0) or 0.0),
+            "action": "KEEP",
+        })
+    return items
+
+
+async def _stitch_and_master_async(
+    valid_records: List[ShotRecord],
+    output_dir: str,
+    target_stitched: str,
+    crossfade_seconds: float = 0.08,
+    enable_color_match: bool = True,
+    film_grain: float = 0.0,
+    edl: Optional[List[Dict[str, Any]]] = None,
+    enable_lyria_music: bool = False,
+    music_prompt: Optional[str] = None,
+    voiceover_wav_path: Optional[str] = None,
+    music_wav_path: Optional[str] = None,
+    dialogue_gain: float = 1.0,
+    ambience_gain: float = 0.85,
+    music_gain: float = 0.35,
+    normalize_lufs: bool = True,
+    original_intent: str = "",
+) -> tuple[str, Optional[str]]:
+    """Stitches kept clips (using `stitch_videos_with_edl` when available) and applies optional Lyria + 3-stem audio mix."""
+    valid_clips = [r.video_path for r in valid_records if r.video_path and os.path.exists(r.video_path)]
+    if not valid_clips:
+        raise ValueError("No valid shot clips to stitch.")
+
+    edl_stitch_fn = getattr(media_ops, "stitch_videos_with_edl", None)
+    has_non_trivial_edl = bool(edl) or any(abs(float(getattr(r, "audio_offset_sec", 0.0) or 0.0)) > 0.01 for r in valid_records)
+    use_edl_stitch = callable(edl_stitch_fn) and (
+        has_non_trivial_edl or enable_color_match or float(film_grain or 0.0) > 0.0
+    )
+
+    if use_edl_stitch and callable(edl_stitch_fn):
+        clip_map = {r.shot_index: r.video_path for r in valid_records if r.video_path}
+        edl_items = list(edl) if edl else _build_default_edl_from_records(valid_records, crossfade_seconds)
+        edl_items = [it for it in edl_items if int(it.get("shot_index", -1)) in clip_map and str(it.get("action", "KEEP")).upper() not in ("DROP", "REMOVE", "SKIP", "OMIT")]
+        if edl_items:
+            stitch_kwargs: Dict[str, Any] = {}
+            try:
+                sig = inspect.signature(edl_stitch_fn)
+                if "enable_color_match" in sig.parameters:
+                    stitch_kwargs["enable_color_match"] = bool(enable_color_match)
+                if "film_grain" in sig.parameters:
+                    stitch_kwargs["film_grain"] = float(film_grain or 0.0)
+            except (TypeError, ValueError):
+                pass
+            stitched_path = await asyncio.to_thread(
+                edl_stitch_fn,
+                clip_map,
+                edl_items,
+                target_stitched,
+                **stitch_kwargs,
+            )
+        else:
+            stitched_path = await asyncio.to_thread(stitch_videos, valid_clips, target_stitched, crossfade_seconds)
+    else:
+        stitched_path = await asyncio.to_thread(stitch_videos, valid_clips, target_stitched, crossfade_seconds)
+
+    resolved_music_wav = music_wav_path if (music_wav_path and os.path.exists(music_wav_path)) else None
+    want_lyria = bool(enable_lyria_music or (music_prompt and music_prompt.strip()))
+    if want_lyria and not resolved_music_wav:
+        lyria_fn = getattr(omni_direct, "generate_lyria_music_wav", None)
+        if callable(lyria_fn):
+            m_prompt = (music_prompt or "").strip() or (
+                f"Cinematic instrumental background score matching this commercial mood: {original_intent}. "
+                "Clean modern production, warm acoustic and subtle synth textures, no vocals."
+            )
+            try:
+                bgm_bytes, _bgm_meta = await asyncio.to_thread(lyria_fn, prompt=m_prompt)
+                bgm_out = os.path.join(output_dir, "lyria_music.wav")
+                Path(bgm_out).write_bytes(bgm_bytes)
+                resolved_music_wav = os.path.abspath(bgm_out)
+            except Exception as bgm_err:
+                print(f"[AudioStudio Notice] Lyria music generation skipped: {bgm_err}")
+
+    resolved_vo_wav = voiceover_wav_path if (voiceover_wav_path and os.path.exists(voiceover_wav_path)) else None
+    non_default_audio = (
+        abs(float(dialogue_gain) - 1.0) > 0.01
+        or abs(float(ambience_gain) - 0.85) > 0.01
+        or abs(float(music_gain) - 0.35) > 0.01
+        or not bool(normalize_lufs)
+    )
+    if resolved_vo_wav or resolved_music_wav or (non_default_audio and len(valid_clips) >= 1):
+        mix_fn = getattr(media_ops, "mix_soundtrack_into_video", None)
+        if callable(mix_fn):
+            stem_out = Path(stitched_path).with_name(f"{Path(stitched_path).stem}_mastered.mp4")
+            mix_kwargs: Dict[str, Any] = {
+                "voiceover_wav_path": resolved_vo_wav,
+                "music_wav_path": resolved_music_wav,
+            }
+            try:
+                sig = inspect.signature(mix_fn)
+                for k, v in (
+                    ("dialogue_gain", float(dialogue_gain)),
+                    ("ambience_gain", float(ambience_gain)),
+                    ("music_gain", float(music_gain)),
+                    ("normalize_lufs", bool(normalize_lufs)),
+                ):
+                    if k in sig.parameters:
+                        mix_kwargs[k] = v
+            except (TypeError, ValueError):
+                pass
+            try:
+                mastered_path = await asyncio.to_thread(mix_fn, stitched_path, str(stem_out), **mix_kwargs)
+                if mastered_path and os.path.exists(mastered_path) and os.path.abspath(mastered_path) != os.path.abspath(stitched_path):
+                    shutil.copyfile(mastered_path, stitched_path)
+            except Exception as mix_err:
+                print(f"[AudioStudio Notice] 3-stem soundtrack mix skipped: {mix_err}")
+
+    return stitched_path, resolved_music_wav
+
+
 async def _execute_single_shot(
     idx: int,
     spec: StoryboardEntrySpec,
@@ -366,12 +764,20 @@ async def _execute_single_shot(
     tts_voice: str = DirectConfig.DEFAULT_TTS_VOICE,
     tts_style: str = "",
     tts_language: str = "en-US",
+    style_bible: Optional[str] = None,
+    take_source: str = "auto",
+    existing_takes: Optional[List[Dict[str, Any]]] = None,
     gen_client: Optional[genai.Client] = None,
     rater_client: Optional[genai.Client] = None,
 ) -> ShotRecord:
-    """Executes TTS pre-synthesis (in tpvg_tts mode), Director Prompt optimization, Omni render, OpenCV guards, and Auto-Rater v2."""
+    """Executes TTS pre-synthesis (in tpvg_tts mode), Director Prompt optimization, Omni render, OpenCV guards, Take Bin, and Auto-Rater v2."""
     shot_idx = spec.scene_number
     raw_prompt = f"{spec.camera_angle} shot: {spec.description}"
+    screen_direction = getattr(spec, "screen_direction", None)
+    lighting_lens_note = getattr(spec, "lighting_lens_note", None)
+    location_id = getattr(spec, "location_id", None)
+    audio_offset_sec = float(getattr(spec, "audio_offset_sec", 0.0) or 0.0)
+
     clip_path = os.path.join(output_dir, f"shot_{shot_idx}.mp4")
     ff_path = os.path.join(output_dir, f"shot_{shot_idx}_first_frame.png")
     lf_path = os.path.join(output_dir, f"shot_{shot_idx}_last_frame.png")
@@ -414,7 +820,7 @@ async def _execute_single_shot(
         with open(tts_wav_path, "wb") as tfp:
             tfp.write(wav_bytes)
         tts_dur_sec = float(tts_meta.get("duration_sec") or 0.0)
-        if eff_audio_mode == "on_camera" and is_r2v_shot:
+        if eff_audio_mode == "on_camera" and is_r2v_shot and _tpvg_audio_allowed(explicit_tpvg_mode=tpvg_tts_enabled):
             tts_chunks_b64 = split_wav_reference_chunks(wav_bytes, chunk_sec=3.0, max_chunks=5)
         print(
             f"[Shot #{shot_idx} TTS] model={tts_meta.get('model')} voice={shot_voice} "
@@ -431,20 +837,47 @@ async def _execute_single_shot(
         audio_mode=eff_audio_mode,
         tts_audio_path=os.path.abspath(tts_wav_path) if tts_wav_path else None,
         tts_duration_sec=tts_dur_sec,
+        screen_direction=screen_direction,
+        lighting_lens_note=lighting_lens_note,
+        location_id=location_id,
+        takes=list(existing_takes or []),
+        audio_offset_sec=audio_offset_sec,
     )
 
     best_score: float = -1.0
     best_bytes: Optional[bytes] = None
     best_prompt: str = raw_prompt
     best_eval: Optional[Dict[str, Any]] = None
+    best_take_id: Optional[str] = None
     feedback: Optional[str] = None
     detected_issues: Optional[List[str]] = None
 
     omni_dialogue = None if (tpvg_tts_enabled and eff_audio_mode == "off_camera_vo") else spec.spoken_dialogue
+    eff_eval_criteria = spec.evaluation_criteria
+    if style_bible and str(style_bible).strip():
+        eff_eval_criteria = f"LOCKED STYLE BIBLE: {style_bible.strip()}\n{eff_eval_criteria}".strip()
+
+    def _record_take(attempt_num: int, take_bytes: bytes, take_prompt: str, take_score: float) -> str:
+        next_n = len(record.takes) + 1
+        t_id = f"take_{next_n}"
+        t_path = os.path.join(output_dir, f"shot_{shot_idx}_take_{next_n}.mp4")
+        with open(t_path, "wb") as tfp:
+            tfp.write(take_bytes)
+        record.takes.append({
+            "take_id": t_id,
+            "attempt": attempt_num,
+            "video_path": os.path.abspath(t_path),
+            "quality_score": round(float(take_score), 3),
+            "prompt": take_prompt,
+            "resolution": resolution,
+            "source": take_source,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return t_id
 
     for attempt in range(max(1, max_attempts)):
         record.attempts_used = attempt + 1
-        opt_prompt = await optimize_shot_prompt_direct(
+        opt_prompt = await _call_optimize_shot_prompt(
             raw_prompt=raw_prompt,
             feedback=feedback,
             voice_transcript=omni_dialogue,
@@ -454,6 +887,9 @@ async def _execute_single_shot(
             vision_profile=vision_profile,
             shot_spec=spec,
             detected_issues=detected_issues,
+            style_bible=style_bible,
+            screen_direction=screen_direction,
+            lighting_lens_note=lighting_lens_note,
             client=rater_client,
         )
 
@@ -465,7 +901,8 @@ async def _execute_single_shot(
         )
         shot_in_img = prev_frame_b64 if is_i2v_shot else None
         shot_in_vid = prev_video_tail_b64 if is_extend_shot else None
-        shot_aud_refs = tts_chunks_b64 if (is_r2v_shot and tts_chunks_b64) else None
+        tpvg_ok_now = _tpvg_audio_allowed(explicit_tpvg_mode=tpvg_tts_enabled)
+        shot_aud_refs = tts_chunks_b64 if (is_r2v_shot and tts_chunks_b64 and tpvg_ok_now) else None
 
         print(
             f"[Shot #{shot_idx} | Attempt {attempt + 1}/{max_attempts}] "
@@ -516,10 +953,12 @@ async def _execute_single_shot(
             det_signals["r2v_f0_mae"] = r2v_f0_mae
             det_signals["locked_to_ref"] = locked_to_ref
             if locked_to_ref:
+                take_id = _record_take(attempt + 1, video_bytes, opt_prompt, 0.35)
                 if 0.35 > best_score:
                     best_score = 0.35
                     best_bytes = video_bytes
                     best_prompt = opt_prompt
+                    best_take_id = take_id
                 if attempt < max_attempts - 1:
                     detected_issues = ["r2v_white_backdrop_echo"]
                     feedback = (
@@ -537,10 +976,12 @@ async def _execute_single_shot(
             det_signals["peak_early_mae"] = peak_mae
             det_signals["has_jump_cut"] = has_jump_cut
             if is_extend_shot and has_jump_cut:
+                take_id = _record_take(attempt + 1, video_bytes, opt_prompt, 0.40)
                 if 0.40 > best_score:
                     best_score = 0.40
                     best_bytes = video_bytes
                     best_prompt = opt_prompt
+                    best_take_id = take_id
                 if attempt < max_attempts - 1:
                     detected_issues = ["seam_jump_or_momentum_stall"]
                     feedback = (
@@ -554,7 +995,7 @@ async def _execute_single_shot(
             shot_index=shot_idx,
             prompt=opt_prompt,
             video_path=clip_path,
-            evaluation_criteria=spec.evaluation_criteria,
+            evaluation_criteria=eff_eval_criteria,
             spoken_dialogue=spec.spoken_dialogue,
             reference_images_b64=reference_images_b64,
             prev_last_frame_b64=boundary_ref_b64,
@@ -568,11 +1009,12 @@ async def _execute_single_shot(
         attempt_avu_sec = time.monotonic() - t_avu0
         record.avu_sec = round(record.avu_sec + attempt_avu_sec, 2)
         score = float(eval_res.get("score", 0.0))
+        take_id = _record_take(attempt + 1, video_bytes, opt_prompt, score)
         avu_toks = (eval_res.get("deterministic_telemetry") or {}).get("avu_tool_use_tokens")
         print(
             f"  -> Score={score:.2f} ({eval_res.get('verdict')}) | "
             f"WER={eval_res.get('transcript_wer')} | AVU_tokens={avu_toks} | "
-            f"render={attempt_render_sec:.1f}s avu={attempt_avu_sec:.1f}s"
+            f"render={attempt_render_sec:.1f}s avu={attempt_avu_sec:.1f}s | take={take_id}"
         )
 
         if score > best_score:
@@ -580,6 +1022,7 @@ async def _execute_single_shot(
             best_bytes = video_bytes
             best_prompt = opt_prompt
             best_eval = eval_res
+            best_take_id = take_id
 
         if score >= 0.8 or attempt == max_attempts - 1:
             break
@@ -599,6 +1042,7 @@ async def _execute_single_shot(
         record.verdict = (best_eval or {}).get("verdict", "PASSED" if best_score >= 0.8 else "COMPLETED_BEST_OF_K")
         record.detected_genmedia_issues = list((best_eval or {}).get("detected_genmedia_issues") or [])
         record.evaluation_report = best_eval
+        record.active_take_id = best_take_id
 
     return record
 
@@ -647,8 +1091,24 @@ async def _upscale_manifest_shots_async(
                 True,
                 active_gen_client,
             )
+            next_n = len(rec.takes) + 1
+            conform_take_id = f"take_{next_n}"
+            conform_take_path = os.path.join(manifest.output_dir, f"shot_{rec.shot_index}_take_{next_n}.mp4")
+            with open(conform_take_path, "wb") as tfp:
+                tfp.write(up_bytes)
             with open(rec.video_path, "wb") as fp:
                 fp.write(up_bytes)
+            rec.takes.append({
+                "take_id": conform_take_id,
+                "attempt": next_n,
+                "video_path": os.path.abspath(conform_take_path),
+                "quality_score": rec.quality_score,
+                "prompt": rec.prompt,
+                "resolution": tgt_res,
+                "source": "conform",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            })
+            rec.active_take_id = conform_take_id
             if rec.first_frame_path:
                 await asyncio.to_thread(extract_first_frame, rec.video_path, rec.first_frame_path)
             if rec.last_frame_path:
@@ -667,18 +1127,36 @@ async def _upscale_manifest_shots_async(
     manifest.draft_resolution = src_res
 
     valid_records = [r for r in manifest.shots if r.video_path and os.path.exists(r.video_path)]
-    valid_clips = [r.video_path for r in valid_records if r.video_path]
-    if valid_clips:
+    if valid_records:
         nominal_sec = sum(int(r.duration_sec or manifest.duration_per_shot_sec) for r in valid_records)
         stitched_name = f"output_stitched_{nominal_sec}s.mp4"
         target_stitched = manifest.stitched_video_path or os.path.join(manifest.output_dir, stitched_name)
         t_st0 = time.monotonic()
-        stitched_path = await asyncio.to_thread(stitch_videos, valid_clips, target_stitched, crossfade_seconds)
+        stitched_path, music_wav_p = await _stitch_and_master_async(
+            valid_records=valid_records,
+            output_dir=manifest.output_dir,
+            target_stitched=target_stitched,
+            crossfade_seconds=crossfade_seconds,
+            enable_color_match=manifest.enable_color_match,
+            film_grain=manifest.film_grain,
+            edl=manifest.edl or None,
+            enable_lyria_music=manifest.enable_lyria_music,
+            music_prompt=manifest.music_prompt,
+            voiceover_wav_path=manifest.voiceover_wav_path,
+            music_wav_path=manifest.music_wav_path,
+            dialogue_gain=manifest.dialogue_gain,
+            ambience_gain=manifest.ambience_gain,
+            music_gain=manifest.music_gain,
+            normalize_lufs=manifest.normalize_lufs,
+            original_intent=manifest.original_intent,
+        )
         manifest.stitch_and_seam_audit_sec = round(
             manifest.stitch_and_seam_audit_sec + (time.monotonic() - t_st0), 2
         )
         manifest.stitched_video_path = stitched_path
         manifest.stitched_duration_sec = round(get_video_duration(stitched_path), 2)
+        if music_wav_p:
+            manifest.music_wav_path = music_wav_p
 
     manifest_path = os.path.join(manifest.output_dir, "run_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as fp:
@@ -711,6 +1189,18 @@ async def run_standalone_pipeline_async(
     draft_resolution: str = "360p",
     max_parallel_upscales: int = 3,
     resume: bool = False,
+    style_bible: Optional[str] = None,
+    pause_after_preprod: bool = False,
+    enable_color_match: bool = True,
+    film_grain: float = 0.0,
+    enable_lyria_music: bool = False,
+    music_prompt: Optional[str] = None,
+    dialogue_gain: float = 1.0,
+    ambience_gain: float = 0.85,
+    music_gain: float = 0.35,
+    normalize_lufs: bool = True,
+    existing_location_plates: Optional[Dict[str, str]] = None,
+    existing_takes_by_shot: Optional[Dict[int, List[Dict[str, Any]]]] = None,
     gen_client: Optional[genai.Client] = None,
     rater_client: Optional[genai.Client] = None,
     _defer_upscale: bool = False,
@@ -737,35 +1227,156 @@ async def run_standalone_pipeline_async(
     if reference_paths:
         reference_b64s = [encode_image_file_b64(p) for p in reference_paths]
         saved_anchor_path = os.path.join(abs_out_dir, "reference_anchor.png")
-        shutil.copyfile(reference_paths[0], saved_anchor_path)
+        if os.path.abspath(reference_paths[0]) != os.path.abspath(saved_anchor_path):
+            shutil.copyfile(reference_paths[0], saved_anchor_path)
+
+    resolved_style_bible: Optional[str] = (
+        style_bible.strip()
+        if (style_bible and style_bible.strip())
+        else (vision_profile.style_anchor.strip() if (vision_profile and vision_profile.style_anchor) else None)
+    )
 
     if storyboard_specs:
-        specs = list(storyboard_specs)
+        specs: List[ShotSpec] = [ShotSpec.model_validate(s) for s in storyboard_specs]
         num_shots = len(specs)
     else:
-        specs = await generate_storyboard_direct(
-            intent=prompt,
-            num_shots=num_shots,
-            mode=mode,
-            voice_transcript=voice_transcript,
-            default_duration_sec=duration,
-            client=active_rater_client,
-        )
+        if pause_after_preprod and not resolved_style_bible:
+            try:
+                plan = await generate_vision_and_plan_direct(
+                    intent=prompt,
+                    num_shots=num_shots,
+                    mode=mode,
+                    aspect_ratio=aspect_ratio,
+                    voice_transcript=voice_transcript,
+                    default_duration_sec=duration,
+                    tts_voice=tts_voice,
+                    tts_style=tts_style,
+                    client=active_rater_client,
+                )
+                vision_profile = vision_profile or plan.vision_profile
+                resolved_style_bible = resolved_style_bible or plan.vision_profile.style_anchor
+                specs = [ShotSpec.model_validate(s) for s in plan.shots]
+            except Exception:
+                raw_specs = await generate_storyboard_direct(
+                    intent=prompt,
+                    num_shots=num_shots,
+                    mode=mode,
+                    voice_transcript=voice_transcript,
+                    default_duration_sec=duration,
+                    client=active_rater_client,
+                )
+                specs = [ShotSpec.model_validate(s) for s in raw_specs]
+        else:
+            raw_specs = await generate_storyboard_direct(
+                intent=prompt,
+                num_shots=num_shots,
+                mode=mode,
+                voice_transcript=voice_transcript,
+                default_duration_sec=duration,
+                client=active_rater_client,
+            )
+            specs = [ShotSpec.model_validate(s) for s in raw_specs]
 
     if voice_transcript and all(not s.spoken_dialogue for s in specs):
         seg_lines = _segment_voiceover(voice_transcript, len(specs))
         for s, line in zip(specs, seg_lines):
             s.spoken_dialogue = line
 
+    location_plates = await _prepare_location_plates_async(
+        specs=specs,
+        output_dir=abs_out_dir,
+        aspect_ratio=aspect_ratio,
+        style_bible=resolved_style_bible,
+        existing_plates=existing_location_plates,
+        generate_all_locations=pause_after_preprod,
+        client=active_rater_client,
+    )
+
     effective_modes = [
-        _resolve_effective_shot_mode(mode, s.mode_override, i, bool(reference_b64s))
+        _resolve_effective_shot_mode(mode, s.mode_override, i, bool(reference_b64s or location_plates))
         for i, s in enumerate(specs)
     ]
+
+    if pause_after_preprod:
+        pending_records = [
+            ShotRecord(
+                shot_index=s.scene_number,
+                effective_mode=effective_modes[i],
+                duration_sec=resolve_omni_shot_duration(
+                    requested_sec=s.duration_sec,
+                    default_sec=duration,
+                    task_or_mode=effective_modes[i],
+                    is_two_frame_interp=False,
+                ),
+                prompt=_apply_director_continuity_directives(
+                    f"{s.camera_angle} shot: {s.description}",
+                    style_bible=resolved_style_bible,
+                    screen_direction=s.screen_direction,
+                    lighting_lens_note=s.lighting_lens_note,
+                ),
+                evaluation_criteria=s.evaluation_criteria,
+                spoken_dialogue=s.spoken_dialogue,
+                audio_mode=s.audio_mode,
+                screen_direction=s.screen_direction,
+                lighting_lens_note=s.lighting_lens_note,
+                location_id=s.location_id,
+                audio_offset_sec=s.audio_offset_sec,
+                verdict="AWAITING_APPROVAL",
+            )
+            for i, s in enumerate(specs)
+        ]
+        gate_manifest = WorkflowManifest(
+            created_at_utc=datetime.now(timezone.utc).isoformat(),
+            original_intent=prompt,
+            mode=mode,
+            num_shots=len(specs),
+            status="awaiting_approval",
+            style_bible=resolved_style_bible,
+            duration_per_shot_sec=duration,
+            aspect_ratio=aspect_ratio,
+            resolution=tgt_res,
+            draft_mode=active_draft,
+            draft_resolution=drf_res if active_draft else None,
+            elapsed_sec=round(time.monotonic() - t0, 2),
+            output_dir=abs_out_dir,
+            reference_anchor_path=saved_anchor_path,
+            location_plates=location_plates,
+            storyboard_specs=[s.model_dump() for s in specs],
+            enable_color_match=enable_color_match,
+            film_grain=film_grain,
+            enable_lyria_music=bool(enable_lyria_music or (music_prompt and music_prompt.strip())),
+            music_prompt=music_prompt,
+            dialogue_gain=dialogue_gain,
+            ambience_gain=ambience_gain,
+            music_gain=music_gain,
+            normalize_lufs=normalize_lufs,
+            tts_model=resolved_tts_model,
+            tts_voice=tts_voice if tpvg_tts_enabled else None,
+            shots=pending_records,
+        )
+        manifest_path = os.path.join(abs_out_dir, "run_manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as fp:
+            fp.write(gate_manifest.model_dump_json(indent=2))
+        print(f"[Pre-Prod Greenlight Gate] status=awaiting_approval | Manifest: {manifest_path}")
+        return gate_manifest
+
+    def _shot_refs_for(sp: ShotSpec) -> Optional[List[str]]:
+        refs: List[str] = list(reference_b64s or [])
+        loc = getattr(sp, "location_id", None)
+        if loc:
+            norm_loc = re.sub(r"[^a-z0-9_]+", "_", str(loc).strip().lower()).strip("_")
+            plate_p = location_plates.get(norm_loc)
+            if plate_p and os.path.exists(plate_p):
+                plate_b64 = encode_image_file_b64(plate_p)
+                if plate_b64 not in refs:
+                    refs.append(plate_b64)
+        return refs[:6] if refs else None
+
     can_parallel = all(m == "reference" for m in effective_modes) and len(specs) > 1 and not tpvg_tts_enabled
 
     async def _resume_existing_shot(
         i: int,
-        sp: StoryboardEntrySpec,
+        sp: ShotSpec,
         eff_m: str,
         existing_clip: str,
         prev_last_frame: Optional[str] = None,
@@ -776,6 +1387,7 @@ async def run_standalone_pipeline_async(
             await asyncio.to_thread(extract_first_frame, existing_clip, ff_p)
         if not os.path.exists(lf_p):
             await asyncio.to_thread(extract_last_frame, existing_clip, lf_p)
+        shot_refs = _shot_refs_for(sp)
         t_av = time.monotonic()
         eval_res = await evaluate_clip_quality_direct(
             shot_index=i + 1,
@@ -783,7 +1395,7 @@ async def run_standalone_pipeline_async(
             video_path=existing_clip,
             evaluation_criteria=sp.evaluation_criteria,
             spoken_dialogue=sp.spoken_dialogue,
-            reference_images_b64=reference_b64s,
+            reference_images_b64=shot_refs,
             prev_last_frame_b64=prev_last_frame if i > 0 else None,
             is_r2v_shot=(eff_m == "reference"),
             is_extend_shot=(eff_m == "video_extend"),
@@ -800,6 +1412,7 @@ async def run_standalone_pipeline_async(
             is_two_frame_interp=False,
         )
         print(f"[Resume Shot #{i + 1}] Reusing saved {existing_clip} -> Score={sc_val:.2f}")
+        prior_takes = list((existing_takes_by_shot or {}).get(sp.scene_number) or [])
         return ShotRecord(
             shot_index=i + 1,
             effective_mode=eff_m,
@@ -808,6 +1421,12 @@ async def run_standalone_pipeline_async(
             evaluation_criteria=sp.evaluation_criteria,
             spoken_dialogue=sp.spoken_dialogue,
             audio_mode=sp.audio_mode,
+            screen_direction=sp.screen_direction,
+            lighting_lens_note=sp.lighting_lens_note,
+            location_id=sp.location_id,
+            takes=prior_takes,
+            active_take_id=prior_takes[-1]["take_id"] if prior_takes else None,
+            audio_offset_sec=sp.audio_offset_sec,
             attempts_used=1,
             quality_score=sc_val,
             verdict=eval_res.get("verdict", "PASSED" if sc_val >= 0.8 else "COMPLETED_BEST_OF_K"),
@@ -824,7 +1443,7 @@ async def run_standalone_pipeline_async(
     if can_parallel:
         sem = asyncio.Semaphore(max(1, max_parallel))
 
-        async def _worker(i: int, sp: StoryboardEntrySpec) -> ShotRecord:
+        async def _worker(i: int, sp: ShotSpec) -> ShotRecord:
             async with sem:
                 existing_clip = os.path.join(abs_out_dir, f"shot_{i + 1}.mp4")
                 if resume and os.path.exists(existing_clip) and os.path.getsize(existing_clip) > 50_000:
@@ -833,7 +1452,7 @@ async def run_standalone_pipeline_async(
                     idx=i,
                     spec=sp,
                     effective_mode="reference",
-                    reference_images_b64=reference_b64s,
+                    reference_images_b64=_shot_refs_for(sp),
                     aspect_ratio=aspect_ratio,
                     resolution=render_res,
                     duration=duration,
@@ -845,6 +1464,8 @@ async def run_standalone_pipeline_async(
                     tts_voice=tts_voice,
                     tts_style=tts_style,
                     tts_language=tts_language,
+                    style_bible=resolved_style_bible,
+                    existing_takes=(existing_takes_by_shot or {}).get(sp.scene_number),
                     gen_client=active_gen_client,
                     rater_client=active_rater_client,
                 )
@@ -866,7 +1487,7 @@ async def run_standalone_pipeline_async(
                     idx=i,
                     spec=sp,
                     effective_mode=eff_m,
-                    reference_images_b64=reference_b64s,
+                    reference_images_b64=_shot_refs_for(sp),
                     aspect_ratio=aspect_ratio,
                     resolution=render_res,
                     duration=duration,
@@ -882,6 +1503,8 @@ async def run_standalone_pipeline_async(
                     tts_voice=tts_voice,
                     tts_style=tts_style,
                     tts_language=tts_language,
+                    style_bible=resolved_style_bible,
+                    existing_takes=(existing_takes_by_shot or {}).get(sp.scene_number),
                     gen_client=active_gen_client,
                     rater_client=active_rater_client,
                 )
@@ -905,12 +1528,15 @@ async def run_standalone_pipeline_async(
         if crossfade_seconds is not None
         else (0.0 if all(m == "reference" for m in effective_modes) else 0.08)
     )
+    want_lyria = bool(enable_lyria_music or (music_prompt and music_prompt.strip()))
 
     manifest = WorkflowManifest(
         created_at_utc=datetime.now(timezone.utc).isoformat(),
         original_intent=prompt,
         mode=mode,
         num_shots=len(specs),
+        status="completed",
+        style_bible=resolved_style_bible,
         duration_per_shot_sec=duration,
         aspect_ratio=aspect_ratio,
         resolution=render_res,
@@ -919,6 +1545,17 @@ async def run_standalone_pipeline_async(
         draft_and_avu_sec=draft_and_avu_sec,
         output_dir=abs_out_dir,
         reference_anchor_path=saved_anchor_path,
+        location_plates=location_plates,
+        storyboard_specs=[s.model_dump() for s in specs],
+        edl=_build_default_edl_from_records(shot_records, resolved_xfade),
+        enable_color_match=enable_color_match,
+        film_grain=film_grain,
+        enable_lyria_music=want_lyria,
+        music_prompt=music_prompt,
+        dialogue_gain=dialogue_gain,
+        ambience_gain=ambience_gain,
+        music_gain=music_gain,
+        normalize_lufs=normalize_lufs,
         shots=shot_records,
     )
 
@@ -957,7 +1594,24 @@ async def run_standalone_pipeline_async(
             stitched_name = f"output_stitched_{nominal_sec}s.mp4"
             target_stitched = os.path.join(abs_out_dir, stitched_name)
             t_st0 = time.monotonic()
-            stitched_path = await asyncio.to_thread(stitch_videos, valid_clips, target_stitched, resolved_xfade)
+            stitched_path, music_wav_p = await _stitch_and_master_async(
+                valid_records=valid_records,
+                output_dir=abs_out_dir,
+                target_stitched=target_stitched,
+                crossfade_seconds=resolved_xfade,
+                enable_color_match=enable_color_match,
+                film_grain=film_grain,
+                edl=manifest.edl,
+                enable_lyria_music=want_lyria,
+                music_prompt=music_prompt,
+                dialogue_gain=dialogue_gain,
+                ambience_gain=ambience_gain,
+                music_gain=music_gain,
+                normalize_lufs=normalize_lufs,
+                original_intent=prompt,
+            )
+            if music_wav_p:
+                manifest.music_wav_path = music_wav_p
             stitched_dur = round(get_video_duration(stitched_path), 2)
             master_report: Optional[Dict[str, Any]] = None
             if len(valid_clips) >= 2:
@@ -1023,6 +1677,7 @@ async def run_standalone_pipeline_async(
             Path(esc_path).write_text(json.dumps(esc_payload, indent=2), encoding="utf-8")
             manifest.escalation_report_path = esc_path
             manifest.human_review_required = True
+            manifest.status = "human_review_required"
 
     manifest.elapsed_sec = round(time.monotonic() - t0, 2)
     manifest_path = os.path.join(abs_out_dir, "run_manifest.json")
@@ -1108,17 +1763,21 @@ async def _repair_scene_shots_with_interpolation(
     scene_default_dur = int(
         scene_spec.duration_sec if scene_spec.duration_sec is not None else manifest.duration_per_shot_sec
     )
+    style_bible = getattr(scene_spec, "style_bible", None) or manifest.style_bible
     any_accepted = False
     n_shots = len(manifest.shots)
 
     for k, trigger_reason in candidates:
         rec = manifest.shots[k]
-        shot_spec = scene_spec.shots[k] if k < len(scene_spec.shots) else StoryboardEntrySpec(
+        shot_spec = scene_spec.shots[k] if k < len(scene_spec.shots) else ShotSpec(
             scene_number=rec.shot_index,
             description=rec.prompt,
             evaluation_criteria=rec.evaluation_criteria,
             spoken_dialogue=rec.spoken_dialogue,
             duration_sec=rec.duration_sec,
+            screen_direction=rec.screen_direction,
+            lighting_lens_note=rec.lighting_lens_note,
+            location_id=rec.location_id,
         )
         orig_score = float(rec.quality_score if rec.quality_score is not None else 0.0)
         print(
@@ -1142,6 +1801,7 @@ async def _repair_scene_shots_with_interpolation(
                 num_refs=num_scene_refs,
                 aspect_ratio=manifest.aspect_ratio,
             )
+            start_prompt = _ensure_style_bible_in_prompt(start_prompt, style_bible)
             start_bytes = await asyncio.to_thread(
                 generate_reference_image_direct,
                 prompt=start_prompt,
@@ -1161,6 +1821,7 @@ async def _repair_scene_shots_with_interpolation(
                 num_refs=num_scene_refs,
                 aspect_ratio=manifest.aspect_ratio,
             )
+            end_prompt = _ensure_style_bible_in_prompt(end_prompt, style_bible)
             end_bytes = await asyncio.to_thread(
                 generate_reference_image_direct,
                 prompt=end_prompt,
@@ -1185,7 +1846,7 @@ async def _repair_scene_shots_with_interpolation(
             is_two_frame_interp=True,
         )
         prev_feedback = (rec.evaluation_report or {}).get("feedback")
-        interp_prompt = await optimize_shot_prompt_direct(
+        interp_prompt = await _call_optimize_shot_prompt(
             raw_prompt=f"{shot_spec.camera_angle} shot: {shot_spec.description}",
             feedback=(
                 f"Bridge smoothly from starting frame to final frame in one continuous single-take shot. "
@@ -1195,6 +1856,9 @@ async def _repair_scene_shots_with_interpolation(
             is_extend_shot=False,
             is_r2v_shot=False,
             duration_sec=interp_dur,
+            style_bible=style_bible,
+            screen_direction=getattr(shot_spec, "screen_direction", None),
+            lighting_lens_note=getattr(shot_spec, "lighting_lens_note", None),
             client=active_rater_client,
         )
 
@@ -1270,6 +1934,21 @@ async def _repair_scene_shots_with_interpolation(
             tts_wav = rec.tts_audio_path or os.path.join(manifest.output_dir, f"shot_{rec.shot_index}_tts.wav")
             if rec.audio_mode == "off_camera_vo" and tts_wav and os.path.exists(tts_wav):
                 await asyncio.to_thread(mix_voiceover_onto_video, rec.video_path, tts_wav, rec.video_path)
+            next_n = len(rec.takes) + 1
+            heal_take_id = f"take_{next_n}"
+            heal_take_path = os.path.join(manifest.output_dir, f"shot_{rec.shot_index}_take_{next_n}.mp4")
+            shutil.copyfile(rec.video_path, heal_take_path)
+            rec.takes.append({
+                "take_id": heal_take_id,
+                "attempt": next_n,
+                "video_path": os.path.abspath(heal_take_path),
+                "quality_score": interp_score,
+                "prompt": interp_prompt,
+                "resolution": manifest.resolution,
+                "source": "interp_heal",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            })
+            rec.active_take_id = heal_take_id
             if rec.first_frame_path:
                 await asyncio.to_thread(extract_first_frame, rec.video_path, rec.first_frame_path)
             if rec.last_frame_path:
@@ -1333,6 +2012,15 @@ async def run_multi_scene_pipeline_async(
     tts_language: str = "en-US",
     auto_approve: bool = True,
     resume: bool = False,
+    style_bible: Optional[str] = None,
+    enable_color_match: bool = True,
+    film_grain: float = 0.0,
+    enable_lyria_music: bool = False,
+    music_prompt: Optional[str] = None,
+    dialogue_gain: float = 1.0,
+    ambience_gain: float = 0.85,
+    music_gain: float = 0.35,
+    normalize_lufs: bool = True,
     gen_client: Optional[genai.Client] = None,
     rater_client: Optional[genai.Client] = None,
 ) -> MultiSceneWorkflowManifest:
@@ -1346,6 +2034,13 @@ async def run_multi_scene_pipeline_async(
     active_draft = bool(draft_mode and drf_res != tgt_res)
     if active_draft:
         validate_upscale_transition(drf_res, tgt_res)
+
+    resolved_style_bible = (
+        style_bible.strip()
+        if (style_bible and style_bible.strip())
+        else (vision_profile.style_anchor.strip() if (vision_profile and vision_profile.style_anchor) else None)
+    )
+    want_lyria = bool(enable_lyria_music or (music_prompt and music_prompt.strip()))
 
     active_gen_client = gen_client or get_direct_genai_client(timeout_ms=DirectConfig.VIDEO_GEN_TIMEOUT_MS)
     active_rater_client = rater_client or get_direct_genai_client(timeout_ms=DirectConfig.RATER_TIMEOUT_MS)
@@ -1407,6 +2102,7 @@ async def run_multi_scene_pipeline_async(
                 f"{sc.title or scene_slug} ==="
             )
 
+            sc_style_bible = getattr(sc, "style_bible", None) or resolved_style_bible
             sc_manifest = await run_standalone_pipeline_async(
                 prompt=scene_prompt,
                 output_dir=scene_dir,
@@ -1431,6 +2127,9 @@ async def run_multi_scene_pipeline_async(
                 draft_resolution=drf_res,
                 max_parallel_upscales=max_parallel_upscales,
                 resume=resume,
+                style_bible=sc_style_bible,
+                enable_color_match=enable_color_match,
+                film_grain=film_grain,
                 gen_client=active_gen_client,
                 rater_client=active_rater_client,
                 _defer_upscale=active_draft,
@@ -1497,6 +2196,7 @@ async def run_multi_scene_pipeline_async(
     master_dur: float = 0.0
     master_report: Optional[Dict[str, Any]] = None
     master_stitch_sec: float = 0.0
+    master_music_wav: Optional[str] = None
 
     if scene_videos:
         t_ms0 = time.monotonic()
@@ -1505,8 +2205,32 @@ async def run_multi_scene_pipeline_async(
             or (total_shots * duration)
         )
         target_master = os.path.join(abs_out_dir, f"output_master_{nominal_total_sec}s.mp4")
-        master_video_path = await asyncio.to_thread(
-            stitch_videos, scene_videos, target_master, scene_crossfade_seconds
+        pseudo_records = [
+            ShotRecord(
+                shot_index=i + 1,
+                effective_mode="scene",
+                duration_sec=max(1, int(round(sr.scene_duration_sec or duration))),
+                prompt=sr.title or sr.scene_id,
+                evaluation_criteria="Scene continuity",
+                video_path=sr.scene_video_path,
+            )
+            for i, sr in enumerate(valid_scene_records)
+        ]
+        master_video_path, master_music_wav = await _stitch_and_master_async(
+            valid_records=pseudo_records,
+            output_dir=abs_out_dir,
+            target_stitched=target_master,
+            crossfade_seconds=scene_crossfade_seconds,
+            enable_color_match=enable_color_match,
+            film_grain=film_grain,
+            edl=None,
+            enable_lyria_music=want_lyria,
+            music_prompt=music_prompt,
+            dialogue_gain=dialogue_gain,
+            ambience_gain=ambience_gain,
+            music_gain=music_gain,
+            normalize_lufs=normalize_lufs,
+            original_intent=original_intent or " / ".join(sc.title or sc.scene_id for sc in scenes),
         )
         master_dur = round(get_video_duration(master_video_path), 2)
 
@@ -1600,6 +2324,8 @@ async def run_multi_scene_pipeline_async(
         original_intent=original_intent or " / ".join(sc.title or sc.scene_id for sc in scenes),
         num_scenes=len(scenes),
         total_shots=total_shots,
+        status="human_review_required" if human_review_req else "completed",
+        style_bible=resolved_style_bible,
         duration_per_shot_sec=duration,
         aspect_ratio=aspect_ratio,
         resolution=tgt_res,
@@ -1611,6 +2337,15 @@ async def run_multi_scene_pipeline_async(
         sum_scene_upscale_sec=round(sum(sr.upscale_sec for sr in scene_records), 2),
         master_stitch_and_seam_audit_sec=master_stitch_sec,
         output_dir=abs_out_dir,
+        enable_color_match=enable_color_match,
+        film_grain=film_grain,
+        enable_lyria_music=want_lyria,
+        music_prompt=music_prompt,
+        music_wav_path=master_music_wav,
+        dialogue_gain=dialogue_gain,
+        ambience_gain=ambience_gain,
+        music_gain=music_gain,
+        normalize_lufs=normalize_lufs,
         tts_model=normalize_tts_model_name(tts_model) if any_tpvg_tts else None,
         tts_voice=tts_voice if any_tpvg_tts else None,
         qa_contact_sheet_path=qa_sheet_path,
@@ -1634,7 +2369,7 @@ async def run_multi_scene_pipeline_async(
 
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Standalone ADK-free Multi-Shot & Multi-Scene Video Production Pipeline (Gemini Omni 1.2 Flash + Gemini 3.8 Flash AVU)."
+        description="Standalone ADK-free Multi-Shot & Multi-Scene Video Production Pipeline (Gemini Omni 1.2 Flash + Gemini 4 Hydrogen AVU)."
     )
     parser.add_argument("--prompt", default="", help="Commercial brief or visual narrative prompt.")
     parser.add_argument("--storyboard-json", help="Optional path to single-scene pre-structured JSON storyboard list.")
@@ -1661,6 +2396,27 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help="Validate storyboard/scenes spec (WPM pacing, GA duration bounds, missing assets, angle cuts) and exit without video compute.",
     )
     parser.add_argument("--vision-json", default=None, help="Optional path to director_plan.json / VisionProfileSpec JSON.")
+    parser.add_argument("--style-bible", default=None, help="Project-level locked visual style directive enforced on every shot and plate.")
+    parser.add_argument(
+        "--pause-after-preprod",
+        action="store_true",
+        help="Pre-Prod Greenlight Gate: generates Style Bible, Storyboard, Anchors & Location Plates, saves status='awaiting_approval', and exits cleanly.",
+    )
+    parser.add_argument(
+        "--greenlight",
+        action="store_true",
+        help="Resume from an 'awaiting_approval' run_manifest.json in --output-dir and roll Omni cameras.",
+    )
+    parser.add_argument(
+        "--select-take",
+        default=None,
+        help="Switch active take from the non-destructive Take Bin (<shot_index>:<take_id>) and re-stitch.",
+    )
+    parser.add_argument(
+        "--conform-1080p",
+        action="store_true",
+        help="Offline 360p/720p -> Online 1080p Conform: upscale kept shots to 1080p, record conform takes, and re-stitch.",
+    )
     parser.add_argument(
         "--auto-approve",
         action="store_true",
@@ -1717,6 +2473,32 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Crossfade duration in seconds between distinct scenes in --scenes-json mode (default: 0.0s clean cut).",
+    )
+    parser.add_argument(
+        "--enable-color-match",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable DI Reinhard LAB color matching across stitched clips (default: enabled).",
+    )
+    parser.add_argument(
+        "--film-grain",
+        type=float,
+        default=0.0,
+        help="Unified DI film grain strength (0.0 to 15.0, default: 0.0).",
+    )
+    parser.add_argument(
+        "--enable-lyria-music",
+        action="store_true",
+        help="Generate a 48 kHz stereo instrumental underscore via Vertex AI Lyria (lyria-002).",
+    )
+    parser.add_argument("--music-prompt", default=None, help="Optional Lyria instrumental music prompt (implies --enable-lyria-music).")
+    parser.add_argument("--dialogue-gain", type=float, default=1.0, help="3-stem mixer dialogue/VO stem gain (default: 1.0).")
+    parser.add_argument("--ambience-gain", type=float, default=0.85, help="3-stem mixer ambience/native audio stem gain (default: 0.85).")
+    parser.add_argument("--music-gain", type=float, default=0.35, help="3-stem mixer Lyria music stem gain (default: 0.35).")
+    parser.add_argument(
+        "--no-normalize-lufs",
+        action="store_true",
+        help="Disable EBU R128 -14 LUFS loudness normalization in the 3-stem audio mixer.",
     )
     parser.add_argument(
         "--resume",
@@ -1783,25 +2565,29 @@ def _run_stage_plates(
 ) -> int:
     """Executes `--stage plates` to synthesize scene plates and render a contact sheet."""
     plate_items: List[Dict[str, Any]] = []
+    cli_style_bible = (args.style_bible or "").strip() or None
     if args.scenes_json:
         raw_scenes_doc = json.loads(Path(args.scenes_json).read_text(encoding="utf-8"))
         if vision_profile is None and isinstance(raw_scenes_doc, dict) and raw_scenes_doc.get("vision_profile"):
             vision_profile = VisionProfileSpec.model_validate(raw_scenes_doc["vision_profile"])
-        style_suffix = f" {vision_profile.style_anchor}" if (vision_profile and vision_profile.style_anchor) else ""
+        doc_style = raw_scenes_doc.get("style_bible") if isinstance(raw_scenes_doc, dict) else None
+        style_bible = cli_style_bible or doc_style or (vision_profile.style_anchor if vision_profile else None)
         raw_scenes_list = raw_scenes_doc.get("scenes", []) if isinstance(raw_scenes_doc, dict) else raw_scenes_doc
         scene_specs = [SceneSpec.model_validate(item) for item in raw_scenes_list]
         for sc in scene_specs:
             sc_dir = os.path.join(abs_out_dir, sc.scene_id)
             os.makedirs(sc_dir, exist_ok=True)
+            sc_style = getattr(sc, "style_bible", None) or style_bible
             target_plate = sc.reference_paths[-1] if (sc.scene_plate_prompt and len(sc.reference_paths) >= 2) else (
                 sc.reference_paths[0] if (sc.scene_plate_prompt and len(sc.reference_paths) == 1) else os.path.join(sc_dir, "scene_plate.png")
             )
             if sc.scene_plate_prompt and not os.path.exists(target_plate):
                 cond_refs = [encode_image_file_b64(p) for p in sc.reference_paths if p != target_plate and os.path.exists(p)] or None
-                img_bytes = generate_reference_image_direct(
-                    prompt=f"{sc.scene_plate_prompt.strip()}{style_suffix}".strip(),
+                img_bytes = _call_generate_reference_image(
+                    prompt=sc.scene_plate_prompt.strip(),
                     reference_images_b64=cond_refs,
                     aspect_ratio=args.aspect_ratio,
+                    style_bible=sc_style,
                 )
                 os.makedirs(os.path.dirname(os.path.abspath(target_plate)), exist_ok=True)
                 Path(target_plate).write_bytes(img_bytes)
@@ -1824,6 +2610,303 @@ def _run_stage_plates(
     return 0
 
 
+def _run_greenlight_cli(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    abs_out_dir: str,
+    vision_profile: Optional[VisionProfileSpec],
+) -> int:
+    """Resumes from an `awaiting_approval` `run_manifest.json` and rolls Omni cameras."""
+    mf_path = os.path.join(abs_out_dir, "run_manifest.json")
+    if not os.path.exists(mf_path):
+        parser.error(f"--greenlight requires an existing run_manifest.json in {abs_out_dir}.")
+    saved = WorkflowManifest.model_validate_json(Path(mf_path).read_text(encoding="utf-8"))
+
+    if saved.storyboard_specs:
+        specs: List[ShotSpec] = [ShotSpec.model_validate(item) for item in saved.storyboard_specs]
+    else:
+        specs = [
+            ShotSpec(
+                scene_number=s.shot_index,
+                description=s.prompt,
+                evaluation_criteria=s.evaluation_criteria,
+                spoken_dialogue=s.spoken_dialogue,
+                audio_mode=s.audio_mode,
+                duration_sec=s.duration_sec,
+                screen_direction=s.screen_direction,
+                lighting_lens_note=s.lighting_lens_note,
+                location_id=s.location_id,
+                audio_offset_sec=s.audio_offset_sec,
+            )
+            for s in saved.shots
+        ]
+
+    # Sync any user edits made directly to `shots` in run_manifest.json back into `specs`
+    shot_by_idx = {s.shot_index: s for s in saved.shots}
+    for sp in specs:
+        sh = shot_by_idx.get(sp.scene_number)
+        if sh:
+            if sh.screen_direction and not sp.screen_direction:
+                sp.screen_direction = sh.screen_direction
+            if sh.lighting_lens_note and not sp.lighting_lens_note:
+                sp.lighting_lens_note = sh.lighting_lens_note
+            if sh.location_id and not sp.location_id:
+                sp.location_id = sh.location_id
+            if sh.duration_sec:
+                sp.duration_sec = sh.duration_sec
+
+    ref_paths = list(args.reference or [])
+    if not ref_paths and saved.reference_anchor_path and os.path.exists(saved.reference_anchor_path):
+        ref_paths = [saved.reference_anchor_path]
+
+    manifest = asyncio.run(
+        run_standalone_pipeline_async(
+            prompt=args.prompt.strip() or saved.original_intent,
+            output_dir=abs_out_dir,
+            mode=args.mode if args.mode != "video_extend" else saved.mode,
+            num_shots=len(specs),
+            duration=args.duration if args.duration != 10 else saved.duration_per_shot_sec,
+            aspect_ratio=args.aspect_ratio if args.aspect_ratio != "16:9" else saved.aspect_ratio,
+            resolution=args.resolution if args.resolution != "720p" else saved.resolution,
+            reference_paths=ref_paths or None,
+            voice_transcript=args.voice_transcript,
+            storyboard_specs=specs,
+            vision_profile=vision_profile,
+            tts_model=args.tts_model,
+            tts_voice=args.tts_voice,
+            tts_style=args.tts_style,
+            tts_language=args.tts_language,
+            quality_threshold=args.quality_threshold,
+            auto_approve=args.auto_approve,
+            max_attempts=args.max_attempts,
+            max_parallel=args.max_parallel,
+            crossfade_seconds=args.crossfade,
+            draft_mode=args.draft_mode or saved.draft_mode,
+            draft_resolution=args.draft_resolution if args.draft_resolution != "360p" else (saved.draft_resolution or "360p"),
+            max_parallel_upscales=args.max_parallel_upscales,
+            resume=args.resume,
+            style_bible=(args.style_bible or saved.style_bible),
+            pause_after_preprod=False,
+            enable_color_match=args.enable_color_match,
+            film_grain=args.film_grain if args.film_grain != 0.0 else saved.film_grain,
+            enable_lyria_music=bool(args.enable_lyria_music or saved.enable_lyria_music),
+            music_prompt=args.music_prompt or saved.music_prompt,
+            dialogue_gain=args.dialogue_gain,
+            ambience_gain=args.ambience_gain,
+            music_gain=args.music_gain,
+            normalize_lufs=not args.no_normalize_lufs,
+            existing_location_plates=saved.location_plates,
+        )
+    )
+    print(json.dumps({
+        "status": manifest.status,
+        "stitched_video_path": manifest.stitched_video_path,
+        "stitched_duration_sec": manifest.stitched_duration_sec,
+        "resolution": manifest.resolution,
+        "manifest_path": mf_path,
+        "shot_scores": [s.quality_score for s in manifest.shots],
+    }, indent=2))
+    return 2 if manifest.human_review_required else 0
+
+
+def _run_select_take_cli(args: argparse.Namespace, parser: argparse.ArgumentParser, abs_out_dir: str) -> int:
+    """Switches a shot's active take from the non-destructive Take Bin (`<shot_index>:<take_id>`) and re-stitches."""
+    raw_sel = str(args.select_take or "").strip()
+    if ":" not in raw_sel:
+        parser.error("--select-take must be formatted as '<shot_index>:<take_id>' (e.g., '1:take_2').")
+    idx_str, take_id = raw_sel.split(":", 1)
+    try:
+        shot_idx = int(idx_str.strip())
+    except ValueError:
+        parser.error(f"Invalid shot index in --select-take: '{idx_str}'.")
+    take_id = take_id.strip()
+
+    mf_path = os.path.join(abs_out_dir, "run_manifest.json")
+    if not os.path.exists(mf_path):
+        parser.error(f"--select-take requires an existing run_manifest.json in {abs_out_dir}.")
+    manifest = WorkflowManifest.model_validate_json(Path(mf_path).read_text(encoding="utf-8"))
+
+    target_shot = next((s for s in manifest.shots if s.shot_index == shot_idx), None)
+    if target_shot is None:
+        parser.error(f"Shot #{shot_idx} not found in {mf_path}.")
+
+    chosen_take = next((t for t in target_shot.takes if t.get("take_id") == take_id), None)
+    take_video_path = chosen_take.get("video_path") if chosen_take else None
+    if not take_video_path or not os.path.exists(take_video_path):
+        fallback_p = os.path.join(abs_out_dir, f"shot_{shot_idx}_{take_id}.mp4")
+        if os.path.exists(fallback_p):
+            take_video_path = fallback_p
+        else:
+            parser.error(f"Take '{take_id}' for Shot #{shot_idx} not found in Take Bin or on disk.")
+
+    canonical_clip = target_shot.video_path or os.path.join(abs_out_dir, f"shot_{shot_idx}.mp4")
+    if os.path.abspath(take_video_path) != os.path.abspath(canonical_clip):
+        shutil.copyfile(take_video_path, canonical_clip)
+    target_shot.video_path = os.path.abspath(canonical_clip)
+    target_shot.active_take_id = take_id
+    if chosen_take and chosen_take.get("quality_score") is not None:
+        target_shot.quality_score = float(chosen_take["quality_score"])
+    if target_shot.first_frame_path:
+        extract_first_frame(canonical_clip, target_shot.first_frame_path)
+    if target_shot.last_frame_path:
+        extract_last_frame(canonical_clip, target_shot.last_frame_path)
+
+    valid_records = [r for r in manifest.shots if r.video_path and os.path.exists(r.video_path)]
+    if valid_records:
+        nominal_sec = sum(int(r.duration_sec or manifest.duration_per_shot_sec) for r in valid_records)
+        target_stitched = manifest.stitched_video_path or os.path.join(abs_out_dir, f"output_stitched_{nominal_sec}s.mp4")
+        resolved_xfade = args.crossfade if args.crossfade is not None else 0.08
+        stitched_path, music_wav_p = asyncio.run(
+            _stitch_and_master_async(
+                valid_records=valid_records,
+                output_dir=abs_out_dir,
+                target_stitched=target_stitched,
+                crossfade_seconds=resolved_xfade,
+                enable_color_match=args.enable_color_match,
+                film_grain=args.film_grain if args.film_grain != 0.0 else manifest.film_grain,
+                edl=manifest.edl or None,
+                enable_lyria_music=bool(args.enable_lyria_music or manifest.enable_lyria_music),
+                music_prompt=args.music_prompt or manifest.music_prompt,
+                voiceover_wav_path=manifest.voiceover_wav_path,
+                music_wav_path=manifest.music_wav_path,
+                dialogue_gain=args.dialogue_gain,
+                ambience_gain=args.ambience_gain,
+                music_gain=args.music_gain,
+                normalize_lufs=not args.no_normalize_lufs,
+                original_intent=manifest.original_intent,
+            )
+        )
+        manifest.stitched_video_path = stitched_path
+        manifest.stitched_duration_sec = round(get_video_duration(stitched_path), 2)
+        if music_wav_p:
+            manifest.music_wav_path = music_wav_p
+
+    Path(mf_path).write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    print(json.dumps({
+        "status": "take_selected",
+        "shot_index": shot_idx,
+        "active_take_id": take_id,
+        "stitched_video_path": manifest.stitched_video_path,
+        "stitched_duration_sec": manifest.stitched_duration_sec,
+        "manifest_path": mf_path,
+    }, indent=2))
+    return 0
+
+
+def _run_conform_1080p_cli(args: argparse.Namespace, parser: argparse.ArgumentParser, abs_out_dir: str) -> int:
+    """Offline 360p/720p -> Online 1080p Conform of kept shots + re-stitch."""
+    mf_path = os.path.join(abs_out_dir, "run_manifest.json")
+    if not os.path.exists(mf_path):
+        parser.error(f"--conform-1080p requires an existing run_manifest.json in {abs_out_dir}.")
+    manifest = WorkflowManifest.model_validate_json(Path(mf_path).read_text(encoding="utf-8"))
+
+    kept_indices = None
+    if manifest.edl:
+        kept_indices = {
+            int(it["shot_index"])
+            for it in manifest.edl
+            if str(it.get("action", "KEEP")).upper() not in ("DROP", "REMOVE", "SKIP", "OMIT")
+        }
+
+    src_fallback = manifest.draft_resolution if manifest.draft_mode and manifest.draft_resolution else manifest.resolution
+    if str(src_fallback).lower() in ("1080p", "4k"):
+        src_fallback = "720p"
+
+    gen_client = get_direct_genai_client(timeout_ms=DirectConfig.VIDEO_GEN_TIMEOUT_MS)
+    conformed_count = 0
+    for rec in manifest.shots:
+        if kept_indices is not None and rec.shot_index not in kept_indices:
+            continue
+        active_take = next((t for t in rec.takes if t.get("take_id") == rec.active_take_id), None)
+        src_path = (
+            active_take.get("video_path")
+            if (active_take and active_take.get("video_path") and os.path.exists(active_take["video_path"]))
+            else rec.video_path
+        )
+        if not src_path or not os.path.exists(src_path):
+            continue
+        src_res = str((active_take.get("resolution") if active_take else None) or src_fallback or "360p").strip().lower()
+        if src_res == "1080p":
+            continue
+        validate_upscale_transition(src_res, "1080p")
+        up_bytes, telemetry = upscale_omni_clip_direct(
+            Path(src_path).read_bytes(),
+            target_resolution="1080p",
+            source_resolution=src_res,
+            return_telemetry=True,
+            client=gen_client,
+        )
+        next_n = len(rec.takes) + 1
+        take_id = f"take_{next_n}"
+        take_path = os.path.join(abs_out_dir, f"shot_{rec.shot_index}_take_{next_n}.mp4")
+        Path(take_path).write_bytes(up_bytes)
+        canonical_clip = rec.video_path or os.path.join(abs_out_dir, f"shot_{rec.shot_index}.mp4")
+        Path(canonical_clip).write_bytes(up_bytes)
+        rec.video_path = os.path.abspath(canonical_clip)
+        rec.takes.append({
+            "take_id": take_id,
+            "attempt": next_n,
+            "video_path": os.path.abspath(take_path),
+            "quality_score": rec.quality_score,
+            "prompt": rec.prompt,
+            "resolution": "1080p",
+            "source": "conform",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        rec.active_take_id = take_id
+        rec.upscale_sec = float(telemetry.get("upscale_sec", 0.0))
+        rec.upscale_telemetry = telemetry
+        if rec.first_frame_path:
+            extract_first_frame(canonical_clip, rec.first_frame_path)
+        if rec.last_frame_path:
+            extract_last_frame(canonical_clip, rec.last_frame_path)
+        conformed_count += 1
+
+    manifest.resolution = "1080p"
+    valid_records = [
+        r for r in manifest.shots
+        if r.video_path and os.path.exists(r.video_path) and (kept_indices is None or r.shot_index in kept_indices)
+    ]
+    if valid_records:
+        target_stitched = os.path.join(abs_out_dir, "output_stitched_conform_1080p.mp4")
+        resolved_xfade = args.crossfade if args.crossfade is not None else 0.08
+        stitched_path, music_wav_p = asyncio.run(
+            _stitch_and_master_async(
+                valid_records=valid_records,
+                output_dir=abs_out_dir,
+                target_stitched=target_stitched,
+                crossfade_seconds=resolved_xfade,
+                enable_color_match=args.enable_color_match,
+                film_grain=args.film_grain if args.film_grain != 0.0 else manifest.film_grain,
+                edl=manifest.edl or None,
+                enable_lyria_music=bool(args.enable_lyria_music or manifest.enable_lyria_music),
+                music_prompt=args.music_prompt or manifest.music_prompt,
+                voiceover_wav_path=manifest.voiceover_wav_path,
+                music_wav_path=manifest.music_wav_path,
+                dialogue_gain=args.dialogue_gain,
+                ambience_gain=args.ambience_gain,
+                music_gain=args.music_gain,
+                normalize_lufs=not args.no_normalize_lufs,
+                original_intent=manifest.original_intent,
+            )
+        )
+        manifest.stitched_video_path = stitched_path
+        manifest.stitched_duration_sec = round(get_video_duration(stitched_path), 2)
+        if music_wav_p:
+            manifest.music_wav_path = music_wav_p
+
+    Path(mf_path).write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    print(json.dumps({
+        "status": "conformed_1080p",
+        "conformed_shots": conformed_count,
+        "resolution": manifest.resolution,
+        "stitched_video_path": manifest.stitched_video_path,
+        "stitched_duration_sec": manifest.stitched_duration_sec,
+        "manifest_path": mf_path,
+    }, indent=2))
+    return 0
+
+
 def _run_scenes_cli(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
@@ -1831,9 +2914,11 @@ def _run_scenes_cli(
 ) -> int:
     """Runs multi-scene `--scenes-json` validation or full production."""
     raw_scenes_doc = json.loads(Path(args.scenes_json).read_text(encoding="utf-8"))
+    doc_style_bible: Optional[str] = None
     if isinstance(raw_scenes_doc, dict):
         intent_str = args.prompt.strip() or raw_scenes_doc.get("original_intent", "")
         raw_scenes_list = raw_scenes_doc.get("scenes", [])
+        doc_style_bible = raw_scenes_doc.get("style_bible")
         if vision_profile is None and raw_scenes_doc.get("vision_profile"):
             vision_profile = VisionProfileSpec.model_validate(raw_scenes_doc["vision_profile"])
     else:
@@ -1875,6 +2960,15 @@ def _run_scenes_cli(
             tts_language=args.tts_language,
             auto_approve=args.auto_approve,
             resume=args.resume,
+            style_bible=args.style_bible or doc_style_bible,
+            enable_color_match=args.enable_color_match,
+            film_grain=args.film_grain,
+            enable_lyria_music=bool(args.enable_lyria_music or (args.music_prompt and args.music_prompt.strip())),
+            music_prompt=args.music_prompt,
+            dialogue_gain=args.dialogue_gain,
+            ambience_gain=args.ambience_gain,
+            music_gain=args.music_gain,
+            normalize_lufs=not args.no_normalize_lufs,
         )
     )
     print(json.dumps({
@@ -1918,10 +3012,16 @@ def _run_single_scene_cli(
     vision_profile: Optional[VisionProfileSpec],
 ) -> int:
     """Runs single-scene `--storyboard-json` or `--prompt` validation or production."""
-    specs: Optional[List[StoryboardEntrySpec]] = None
+    specs: Optional[List[ShotSpec]] = None
+    doc_style_bible: Optional[str] = None
     if args.storyboard_json:
         raw_data = json.loads(Path(args.storyboard_json).read_text(encoding="utf-8"))
-        specs = [StoryboardEntrySpec.model_validate(item) for item in raw_data]
+        if isinstance(raw_data, dict):
+            doc_style_bible = raw_data.get("style_bible")
+            raw_list = raw_data.get("shots") or raw_data.get("scenes") or []
+        else:
+            raw_list = raw_data
+        specs = [ShotSpec.model_validate(item) for item in raw_list]
 
     if args.check_spec:
         if not specs:
@@ -1967,8 +3067,27 @@ def _run_single_scene_cli(
             draft_resolution=args.draft_resolution,
             max_parallel_upscales=args.max_parallel_upscales,
             resume=args.resume,
+            style_bible=args.style_bible or doc_style_bible,
+            pause_after_preprod=args.pause_after_preprod,
+            enable_color_match=args.enable_color_match,
+            film_grain=args.film_grain,
+            enable_lyria_music=bool(args.enable_lyria_music or (args.music_prompt and args.music_prompt.strip())),
+            music_prompt=args.music_prompt,
+            dialogue_gain=args.dialogue_gain,
+            ambience_gain=args.ambience_gain,
+            music_gain=args.music_gain,
+            normalize_lufs=not args.no_normalize_lufs,
         )
     )
+    if manifest.status == "awaiting_approval":
+        print(json.dumps({
+            "status": "awaiting_approval",
+            "style_bible": manifest.style_bible,
+            "location_plates": manifest.location_plates,
+            "num_shots": manifest.num_shots,
+            "manifest_path": os.path.join(manifest.output_dir, "run_manifest.json"),
+        }, indent=2))
+        return 0
     print(json.dumps({
         "status": "human_review_required" if manifest.human_review_required else "ok",
         "stitched_video_path": manifest.stitched_video_path,
@@ -1998,6 +3117,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     os.makedirs(abs_out_dir, exist_ok=True)
     vision_profile = _load_optional_vision_profile(args.vision_json)
 
+    if args.select_take:
+        return _run_select_take_cli(args, parser, abs_out_dir)
+    if args.conform_1080p:
+        return _run_conform_1080p_cli(args, parser, abs_out_dir)
+    if args.greenlight:
+        return _run_greenlight_cli(args, parser, abs_out_dir, vision_profile)
     if args.stage == "plan":
         return _run_stage_plan(args, parser, abs_out_dir)
     if args.stage == "plates":
