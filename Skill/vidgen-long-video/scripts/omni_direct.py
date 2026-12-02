@@ -3,10 +3,11 @@
 
 Wraps `google.genai.Client` directly (supporting both Vertex AI ADC with `location='global'`
 and `GEMINI_API_KEY`) for:
-1. Storyboard generation & single-take prompt optimization via `gemini-3.8-flash`.
+1. Storyboard generation & single-take prompt optimization via `gemini-4-hydrogen`.
 2. Video generation (`reference_to_video`, `<FIRST_FRAME>` I2V, `extend`, and standalone `upscale`) via `gemini-omni-1.2-flash`.
-3. Observation-first Auto-Rater v2 & Post-Stitch Master Seam Critic via `gemini-3.8-flash`
+3. Observation-first Auto-Rater v2 & Post-Stitch Master Seam Critic via `gemini-4-hydrogen`
    with server-side Agentic Video Understanding (`MediaProcessing.AGENTIC` / `google:load_video`).
+4. Vertex AI Lyria (`lyria-002`) instrumental soundtrack synthesis & Gemini 3.8 TTS voice synthesis.
 """
 # /// script
 # requires-python = ">=3.10"
@@ -21,6 +22,7 @@ and `GEMINI_API_KEY`) for:
 import argparse
 import asyncio
 import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -31,7 +33,11 @@ import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import urllib.request
+import wave
 
+import google.auth
+import google.auth.transport.requests
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field, model_validator
@@ -56,7 +62,7 @@ from media_ops import (  # noqa: E402
 class DirectConfig:
     """Environment-driven configuration with GA model defaults and zero ADK dependencies."""
 
-    ORCHESTRATOR_MODEL: str = os.getenv("ORCHESTRATOR_MODEL", "gemini-3.8-flash")
+    ORCHESTRATOR_MODEL: str = os.getenv("ORCHESTRATOR_MODEL", "gemini-4-hydrogen")
     VIDEO_GEN_MODEL: str = os.getenv("VIDEO_GEN_MODEL", "gemini-omni-1.2-flash")
     VIDEO_EXTEND_MODEL: str = os.getenv("VIDEO_EXTEND_MODEL", "gemini-omni-1.2-flash")
     VIDEO_EXTEND_FALLBACK_MODEL: str = os.getenv(
@@ -67,11 +73,80 @@ class DirectConfig:
     TTS_MODEL: str = os.getenv("TTS_MODEL", "gemini-3.8-flash-tts")
     TTS_FALLBACK_MODEL: str = os.getenv("TTS_FALLBACK_MODEL", "gemini-2.5-flash-tts")
     DEFAULT_TTS_VOICE: str = os.getenv("DEFAULT_TTS_VOICE", "Kore")
+    LYRIA_MODEL: str = os.getenv("LYRIA_MODEL", "lyria-002")
+    LYRIA_LOCATION: str = os.getenv("LYRIA_LOCATION", "us-central1")
+    TPVG_AUDIO_INPUT_ENABLED: bool = (
+        os.getenv("VIDGEN_ENABLE_TPVG_AUDIO_INPUT", "false").lower() in ("1", "true", "yes")
+    )
     VIDEO_EXTEND_INPUT_SECONDS: float = float(os.getenv("VIDEO_EXTEND_INPUT_SECONDS", "5.0"))
     MEDIA_PROCESSING: str = os.getenv("MEDIA_PROCESSING", "AGENTIC")
     VIDEO_GEN_TIMEOUT_MS: int = int(os.getenv("VIDEO_GEN_TIMEOUT_MS", "600000"))
     RATER_TIMEOUT_MS: int = int(os.getenv("RATER_TIMEOUT_MS", "240000"))
     MAX_PARALLEL_SHOTS: int = int(os.getenv("MAX_PARALLEL_SHOTS", "3"))
+
+
+# Runtime latch flipped automatically if the current GCP project/model returns
+# "This model does not support audio input" (TPVG not allowlisted).
+_TPVG_AUDIO_UNSUPPORTED: bool = False
+
+
+def is_tpvg_audio_available() -> bool:
+    """Returns True only when TPVG audio-reference input is enabled and not rejected by the backend."""
+    return bool(DirectConfig.TPVG_AUDIO_INPUT_ENABLED) and not _TPVG_AUDIO_UNSUPPORTED
+
+
+def reset_tpvg_audio_availability() -> None:
+    """Resets the runtime TPVG capability latch (primarily for tests)."""
+    global _TPVG_AUDIO_UNSUPPORTED
+    _TPVG_AUDIO_UNSUPPORTED = False
+
+
+def _sanitize_b64_media(raw: Optional[str], default_mime: str) -> Optional[Tuple[str, str]]:
+    """Strips data-URI prefixes & whitespace and returns canonical `(clean_b64, mime_type)` for Omni API.
+
+    Rejects URLs/paths (`http://`, `https://`, `gs://`, `file://`, `/output/`, `/api/`) and corrupt
+    non-base64 payloads so Omni's Interactions API never receives invalid base64 strings.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low.startswith(("http://", "https://", "gs://", "file://", "/output/", "/api/")):
+        return None
+    mime = default_mime
+    m = re.match(r"^data:([a-zA-Z0-9/+.-]+)(?:;[^,]*)?;base64,(.*)$", s, re.DOTALL)
+    if m:
+        mime = m.group(1).strip() or default_mime
+        s = m.group(2)
+    elif "," in s[:100] and low.startswith("data:"):
+        s = s.split(",", 1)[1]
+    s = re.sub(r"\s+", "", s)
+    if not s:
+        return None
+    pad = len(s) % 4
+    if pad == 1:
+        return None
+    if pad:
+        s += "=" * (4 - pad)
+    decoded: Optional[bytes] = None
+    try:
+        decoded = base64.b64decode(s, validate=True)
+    except Exception:
+        try:
+            decoded = base64.b64decode(s, altchars=b"-_", validate=True)
+        except Exception:
+            return None
+    if not decoded:
+        return None
+    if mime == "image/png" and decoded.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif mime == "image/png" and decoded[:4] == b"RIFF" and decoded[8:12] == b"WEBP":
+        mime = "image/webp"
+    elif mime == "audio/wav" and (decoded[:3] == b"ID3" or decoded[:2] == b"\xff\xfb"):
+        mime = "audio/mpeg"
+    return base64.b64encode(decoded).decode("ascii"), mime
 
 
 TTS_MODEL_ALIASES: Dict[str, str] = {
@@ -928,6 +1003,7 @@ def generate_reference_image_direct(
     reference_images_b64: Optional[List[str]] = None,
     aspect_ratio: str = "16:9",
     client: Optional[genai.Client] = None,
+    style_bible: Optional[str] = None,
 ) -> bytes:
     """Generates a 16:9/9:16 scene reference plate or interpolation keyframe via `gemini-nano-banana-2.1`.
 
@@ -939,6 +1015,8 @@ def generate_reference_image_direct(
         reference_images_b64: Optional list of up to 4 base64-encoded reference images.
         aspect_ratio: Output frame aspect ratio (e.g. ``"16:9"`` or ``"9:16"``).
         client: Optional pre-configured ``genai.Client``.
+        style_bible: Optional locked project visual style directive. When provided, Nano Banana
+            renders strictly in that art style instead of defaulting to photorealism.
 
     Returns:
         Raw PNG/JPEG bytes of the final non-thought generated image.
@@ -954,7 +1032,22 @@ def generate_reference_image_direct(
             if decoded is not None:
                 img_bytes, mime = decoded
                 contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
-    contents.append(prompt)
+
+    effective_prompt = (prompt or "").strip()
+    if style_bible and str(style_bible).strip():
+        sb = str(style_bible).strip()
+        style_clause = (
+            f"LOCKED PROJECT ART STYLE (MANDATORY): Render strictly in this visual style — {sb}. "
+            "Do NOT switch to photorealism if the style specifies animation, illustration, cel shading, claymation, or stylized art."
+        )
+        if sb.lower() not in effective_prompt.lower():
+            effective_prompt = f"{effective_prompt} {style_clause}".strip()
+        else:
+            effective_prompt = (
+                f"{effective_prompt} "
+                "Do NOT switch to photorealism if the style specifies animation, illustration, cel shading, claymation, or stylized art."
+            ).strip()
+    contents.append(effective_prompt)
 
     cfg = types.GenerateContentConfig(
         response_modalities=["IMAGE"],
@@ -1115,6 +1208,91 @@ def synthesize_tts_track_direct(
 
 
 # ---------------------------------------------------------------------------
+# Direct Vertex AI Lyria Instrumental Music Generation (`lyria-002`)
+# ---------------------------------------------------------------------------
+
+
+def generate_lyria_music_wav(
+    prompt: str,
+    negative_prompt: str = "",
+    seed: Optional[int] = None,
+    project_id: Optional[str] = None,
+    location: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> Tuple[bytes, Dict[str, Any]]:
+    """Generates a 48 kHz stereo instrumental WAV soundtrack using Vertex AI Lyria (`lyria-002`)."""
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        raise ValueError("Music prompt cannot be empty.")
+
+    _load_optional_gcp_env()
+    creds, default_project = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    proj = project_id or os.getenv("GOOGLE_CLOUD_PROJECT") or default_project
+    if not proj:
+        raise ValueError("GOOGLE_CLOUD_PROJECT (or project_id) is required for Vertex AI Lyria.")
+    loc = location or DirectConfig.LYRIA_LOCATION or "us-central1"
+    model = model_name or DirectConfig.LYRIA_MODEL or "lyria-002"
+
+    auth_req = google.auth.transport.requests.Request()
+    creds.refresh(auth_req)
+
+    endpoint = (
+        f"https://{loc}-aiplatform.googleapis.com/v1/projects/{proj}"
+        f"/locations/{loc}/publishers/google/models/{model}:predict"
+    )
+    instance: Dict[str, Any] = {"prompt": clean_prompt}
+    if negative_prompt and negative_prompt.strip():
+        instance["negative_prompt"] = negative_prompt.strip()
+    if seed is not None:
+        instance["seed"] = int(seed)
+
+    payload = json.dumps({"instances": [instance], "parameters": {"sample_count": 1}}).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {creds.token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+
+    predictions = body.get("predictions") or []
+    if not predictions:
+        raise RuntimeError(f"Lyria ({model}) returned no predictions.")
+    pred0 = predictions[0]
+    b64_audio = (
+        pred0.get("bytesBase64Encoded")
+        or pred0.get("audioContent")
+        or pred0.get("audio")
+    )
+    if not b64_audio:
+        raise RuntimeError(f"Lyria ({model}) prediction missing bytesBase64Encoded.")
+
+    raw_bytes = base64.b64decode(b64_audio)
+    wav_bytes = ensure_riff_wav_bytes(raw_bytes, sample_rate=48000, channels=2, sampwidth=2)
+    dur_sec = 0.0
+    rate = 48000
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate = wf.getframerate() or 48000
+            dur_sec = round(wf.getnframes() / float(rate), 3) if rate > 0 else 0.0
+    except Exception:
+        pass
+
+    return wav_bytes, {
+        "model": model,
+        "location": loc,
+        "prompt": clean_prompt,
+        "duration_sec": dur_sec,
+        "sample_rate_hz": int(rate),
+        "bytes": len(wav_bytes),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Direct Gemini Omni 1.2 Flash Video Generation (`interactions.create`)
 # ---------------------------------------------------------------------------
 
@@ -1141,7 +1319,7 @@ def build_omni_control_string(
         is_two_frame_interp=is_two_frame_interp,
     )
     ref_imgs = None if (input_image_b64 or end_image_b64 or input_video_b64) else reference_images_b64
-    _ = reference_audio_b64  # Audio parts are attached natively on R2V / untasked V2V without colliding tags.
+    _ = [] if _TPVG_AUDIO_UNSUPPORTED else (reference_audio_b64 or [])  # Audio parts are attached natively on R2V / untasked V2V without colliding tags.
     mmc_parts: List[str] = []
     source_tags: List[str] = []
     ref_tags: List[str] = []
@@ -1226,8 +1404,10 @@ def build_omni_control_string(
 
 def _sanitize_tail_audio_for_speech_edit(video_b64: str, strip_all: bool = False) -> str:
     """Replaces earlier speech in a 5s `<VIDEO_0>` tail with its trailing 1.4s room-tone bed (or `-an` if needed)."""
+    clean_vid = _sanitize_b64_media(video_b64, "video/mp4")
+    raw_vid_b64 = clean_vid[0] if clean_vid else video_b64
     with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf_in:
-        tf_in.write(base64.b64decode(video_b64))
+        tf_in.write(base64.b64decode(raw_vid_b64))
         in_p = tf_in.name
     out_p = in_p + "_amb.mp4"
     try:
@@ -1343,17 +1523,27 @@ def _build_omni_request_kwargs(
 
     payload: List[Dict[str, Any]] = [{"type": "text", "text": formatted_prompt}]
     if input_image_b64:
-        payload.append({"type": "image", "data": input_image_b64, "mime_type": "image/png"})
+        clean_in = _sanitize_b64_media(input_image_b64, "image/png")
+        if clean_in:
+            payload.append({"type": "image", "data": clean_in[0], "mime_type": clean_in[1]})
     if end_image_b64:
-        payload.append({"type": "image", "data": end_image_b64, "mime_type": "image/png"})
+        clean_end = _sanitize_b64_media(end_image_b64, "image/png")
+        if clean_end:
+            payload.append({"type": "image", "data": clean_end[0], "mime_type": clean_end[1]})
     if input_video_b64:
-        payload.append({"type": "video", "data": input_video_b64, "mime_type": "video/mp4"})
+        clean_vid = _sanitize_b64_media(input_video_b64, "video/mp4")
+        if clean_vid:
+            payload.append({"type": "video", "data": clean_vid[0], "mime_type": clean_vid[1]})
     if ref_imgs:
         for img_b64 in ref_imgs[:6]:
-            payload.append({"type": "image", "data": img_b64, "mime_type": "image/png"})
+            clean_ref = _sanitize_b64_media(img_b64, "image/png")
+            if clean_ref:
+                payload.append({"type": "image", "data": clean_ref[0], "mime_type": clean_ref[1]})
     if ref_auds:
         for aud_b64 in ref_auds[:5]:
-            payload.append({"type": "audio", "data": aud_b64, "mime_type": "audio/wav"})
+            clean_aud = _sanitize_b64_media(aud_b64, "audio/wav")
+            if clean_aud:
+                payload.append({"type": "audio", "data": clean_aud[0], "mime_type": clean_aud[1]})
 
     target_model = model_override or (
         DirectConfig.VIDEO_EXTEND_MODEL if effective_task == "extend" else DirectConfig.VIDEO_GEN_MODEL
@@ -1414,11 +1604,44 @@ def _invoke_omni_with_fallbacks(
     resolution: str,
     eff_duration: int,
 ) -> Any:
-    """Calls `interactions.create` with tail-audio sanitization and safety fallbacks."""
+    """Calls `interactions.create` with TPVG auto-disable, tail-audio sanitization, and safety fallbacks."""
     try:
         return _call_with_backoff_sync(active_client.interactions.create, **kwargs_dict)
     except Exception as err:
         err_l = str(err).lower()
+        if (
+            any(p.get("type") == "audio" for p in payload)
+            and (
+                "does not support audio input" in err_l
+                or ("audio input" in err_l and ("not support" in err_l or "invalid_request" in err_l or "400" in err_l))
+            )
+        ):
+            global _TPVG_AUDIO_UNSUPPORTED
+            _TPVG_AUDIO_UNSUPPORTED = True
+            print(
+                "[Omni Flash Notice] TPVG audio input is not allowlisted on this project/model; "
+                "disabling TPVG mode and retrying without audio reference parts."
+            )
+            no_aud_prompt = build_omni_control_string(
+                prompt=prompt,
+                input_image_b64=input_image_b64,
+                end_image_b64=end_image_b64,
+                input_video_b64=input_video_b64,
+                task=effective_task,
+                reference_images_b64=ref_imgs,
+                reference_audio_b64=None,
+                voice_transcript=voice_transcript,
+                aspect_ratio=aspect_ratio,
+                resolution=resolution,
+                duration=eff_duration,
+            )
+            no_aud_payload = [{"type": "text", "text": no_aud_prompt}] + [
+                p for p in payload[1:] if p.get("type") != "audio"
+            ]
+            return _call_with_backoff_sync(
+                active_client.interactions.create, **{**kwargs_dict, "input": no_aud_payload}
+            )
+
         if effective_task == "extend" and input_video_b64 and (
             "speech edit" in err_l or "unable to process speech" in err_l
         ):
@@ -1509,9 +1732,13 @@ def generate_omni_clip_direct(
     # AudioContent is supported on reference_to_video and untasked (None) requests,
     # and rejected on standard image_to_video or extend requests.
     ref_auds = (
-        [a for a in reference_audio_b64[:5] if a]
-        if (reference_audio_b64 and effective_task in ("reference_to_video", None))
-        else []
+        []
+        if _TPVG_AUDIO_UNSUPPORTED
+        else (
+            [a for a in reference_audio_b64[:5] if a]
+            if (reference_audio_b64 and effective_task in ("reference_to_video", None))
+            else []
+        )
     )
 
     eff_duration = resolve_omni_shot_duration(
@@ -2112,6 +2339,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_img.add_argument("--output", required=True, help="Output PNG file path.")
     p_img.add_argument("--reference", nargs="*", help="Optional conditioning reference image path(s).")
     p_img.add_argument("--aspect-ratio", default="16:9")
+    p_img.add_argument("--style-bible", default=None, help="Optional locked project art style directive.")
 
     p_gen = sub.add_parser("generate-clip", help="Generate a single MP4 clip via gemini-omni-1.2-flash.")
     p_gen.add_argument("--prompt", required=True)
@@ -2200,6 +2428,7 @@ def _dispatch_cli_command(args: argparse.Namespace) -> int:
             prompt=args.prompt,
             reference_images_b64=ref_b64s,
             aspect_ratio=args.aspect_ratio,
+            style_bible=getattr(args, "style_bible", None),
         )
         os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
         with open(args.output, "wb") as fp:
