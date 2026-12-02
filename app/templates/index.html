@@ -1681,15 +1681,16 @@
           : (s.quality_score != null ? `<div class="text-[var(--muted)]">Score: ${Number(s.quality_score).toFixed(2)}</div>` : `<div class="text-[var(--muted)]">Pending AVU audit...</div>`);
         const isRemaking = Boolean(s.is_remaking);
         const eventsList = Array.isArray(s.events) ? s.events : [];
+        const eventsOpen = Boolean((studio.openShotEventOverlays || {})[s.shot_index]);
         const eventsHtml = eventsList.length
           ? eventsList.map(ev => {
               const isManual = ev.source === "Manual";
               const tagCls = isManual
-                ? "text-[var(--warning)] border-[var(--warning)]/60"
-                : "text-[var(--primary)] border-[var(--primary)]/40";
-              return `<div class="flex items-start justify-between gap-2 leading-snug"><span class="text-[var(--fg)]"><span class="font-semibold text-[var(--muted)]">${escapeHtml(ev.actor)}:</span> ${escapeHtml(ev.text)}</span><span class="px-1 py-0 rounded border font-mono text-[10px] shrink-0 ${tagCls}">[${escapeHtml(ev.source || "Auto")}]</span></div>`;
+                ? "text-[var(--warning)] border-[var(--warning)]/70 bg-[var(--warning)]/10"
+                : "text-[var(--primary)] border-[var(--primary)]/50 bg-[var(--primary)]/10";
+              return `<div class="flex items-start justify-between gap-1.5 leading-snug"><span class="text-white/95"><span class="font-semibold text-white/70">${escapeHtml(ev.actor)}:</span> ${escapeHtml(ev.text)}</span><span class="px-1 py-0 rounded border font-mono text-[9px] shrink-0 ${tagCls}">[${escapeHtml(ev.source || "Auto")}]</span></div>`;
             }).join("")
-          : `<div class="text-[var(--muted)]">No shot events recorded yet.</div>`;
+          : `<div class="text-white/60">No shot events recorded yet.</div>`;
 
         return `
           <article onclick="selectShot(${s.shot_index}, true)" class="rounded-xl border bg-[var(--card)] p-3 flex flex-col gap-2 text-xs cursor-pointer transition relative ${isRemaking ? "opacity-55 grayscale-[60%] border-[var(--warning)]/70" : (isSelected ? "clip-selected border-[var(--primary)]" : "border-[var(--card-border)] hover:border-[var(--primary)]/60")}">
@@ -1708,9 +1709,19 @@
               </div>
             </div>
             <div class="flex items-center gap-1 flex-wrap">${stepPill(1, "Script")}${stepPill(2, "Prompt")}${stepPill(3, "Render")}${stepPill(4, "Rater")}</div>
-            <div class="relative">
+            <div class="relative overflow-hidden rounded-lg">
               ${s.video_url ? `<video src="${escapeHtml(s.video_url)}" controls playsinline onclick="event.stopPropagation()" class="w-full aspect-video rounded-lg bg-black border border-[var(--card-border)] object-contain"></video>` : `<div class="w-full aspect-video rounded-lg bg-[var(--bg)] border border-dashed border-[var(--card-border)] flex items-center justify-center text-[var(--muted)]">${s.live_stage === "render" ? "Rendering via Omni Flash..." : "Queued for rendering"}</div>`}
-              ${isRemaking ? `<div class="absolute inset-0 rounded-lg bg-black/55 backdrop-blur-[1px] flex flex-col items-center justify-center gap-1 pointer-events-none"><span class="px-2.5 py-1 rounded-full bg-[var(--card)] border border-[var(--warning)] text-[var(--warning)] font-semibold text-xs">⟳ Remaking Shot #${s.shot_index}...</span><span class="text-[11px] text-white/80">Stage: ${escapeHtml(s.live_stage || "prompt")}</span></div>` : ""}
+              ${isRemaking ? `<div class="absolute inset-0 rounded-lg bg-black/55 backdrop-blur-[1px] flex flex-col items-center justify-center gap-1 pointer-events-none z-10"><span class="px-2.5 py-1 rounded-full bg-[var(--card)] border border-[var(--warning)] text-[var(--warning)] font-semibold text-xs">⟳ Remaking Shot #${s.shot_index}...</span><span class="text-[11px] text-white/80">Stage: ${escapeHtml(s.live_stage || "prompt")}</span></div>` : ""}
+              ${!eventsOpen ? `<button type="button" onclick="event.stopPropagation(); toggleShotEventsOverlay(${s.shot_index})" class="absolute top-2 right-2 z-20 px-2 py-0.5 rounded-md bg-black/75 hover:bg-black/90 border border-[var(--primary)]/70 text-[10px] font-mono text-white shadow cursor-pointer backdrop-blur-sm" title="Show shot event history">Events (${eventsList.length})</button>` : ""}
+              ${eventsOpen ? `
+                <div onclick="event.stopPropagation()" class="absolute top-0 right-0 bottom-0 z-30 w-4/5 max-w-[270px] bg-black/85 backdrop-blur-md border-l border-[var(--primary)]/60 rounded-r-lg p-2 flex flex-col gap-1.5 shadow-xl">
+                  <div class="flex items-center justify-between gap-2 pb-1 border-b border-white/15 shrink-0">
+                    <span class="font-semibold text-[var(--primary)] text-[10px] uppercase tracking-wider">Shot #${s.shot_index} Events (${eventsList.length})</span>
+                    <button type="button" onclick="event.stopPropagation(); toggleShotEventsOverlay(${s.shot_index})" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white text-[10px] font-mono cursor-pointer" title="Close events overlay">✕</button>
+                  </div>
+                  <div class="flex-1 overflow-y-auto space-y-1.5 pr-0.5 text-[11px]">${eventsHtml}</div>
+                </div>
+              ` : ""}
             </div>
             <div class="text-[var(--fg)]"><span class="text-[var(--muted)] font-medium">Screenwriting:</span> ${escapeHtml(s.screenwriting || s.prompt)}</div>
             <details onclick="event.stopPropagation()" class="rounded-lg border border-[var(--card-border)] bg-[var(--bg)] px-2.5 py-1.5">
@@ -1722,15 +1733,14 @@
               <div class="font-semibold text-[var(--success)]">Auto-Rater</div>
               ${raterHtml}
             </div>
-            <div onclick="event.stopPropagation()" class="rounded-lg bg-[var(--bg)] border-l-2 border-l-[var(--primary)] border border-[var(--card-border)] p-2 space-y-1">
-              <div class="flex items-center justify-between">
-                <span class="font-semibold text-[var(--primary)] text-[11px] uppercase tracking-wider">Shot Events</span>
-                <span class="text-[10px] font-mono text-[var(--muted)]">${eventsList.length}</span>
-              </div>
-              <div class="max-h-28 overflow-y-auto space-y-1 pr-0.5 text-[11px]">${eventsHtml}</div>
-            </div>
           </article>`;
       }).join("");
+    }
+
+    function toggleShotEventsOverlay(shotIndex) {
+      studio.openShotEventOverlays = studio.openShotEventOverlays || {};
+      studio.openShotEventOverlays[shotIndex] = !studio.openShotEventOverlays[shotIndex];
+      renderShotCards();
     }
 
     function renderEdlPanel() {
