@@ -188,6 +188,7 @@
           <div class="p-2.5 rounded-xl bg-[var(--bg)] border border-[var(--card-border)]">
             <div class="text-[var(--muted)] mb-1">Target Shots</div>
             <select id="numShotsSelect" class="w-full bg-transparent font-semibold focus:outline-none">
+              <option value="1">1 shot (~10s)</option>
               <option value="2">2 shots (~20s)</option>
               <option value="3" selected>3 shots (~30s)</option>
               <option value="4">4 shots (~40s)</option>
@@ -221,11 +222,38 @@
       <!-- Quick Jump Showcase Runs -->
       <div class="space-y-2">
         <div class="flex items-center justify-between">
-          <span class="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">Or jump into a Saved Showcase Run</span>
+          <span class="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">Recent Projects &amp; Saved Showcase Runs</span>
           <button type="button" onclick="loadSavedRuns()" class="text-xs text-[var(--primary)] hover:underline cursor-pointer">Refresh</button>
         </div>
         <div id="landingShowcaseGrid" class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
           <div class="p-3.5 rounded-xl bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted)]">Loading saved showcase runs...</div>
+        </div>
+      </div>
+
+      <!-- Selectable Benchmark Loadout (Underneath Recent Projects) -->
+      <div id="benchmarkLoadoutSection" class="space-y-2.5 pt-2">
+        <div class="flex items-center justify-between flex-wrap gap-2">
+          <div class="flex items-center gap-2">
+            <span class="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">Benchmark Presets Loadout</span>
+            <span id="benchmarkCountBadge" class="text-[11px] px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--card-border)] text-[var(--primary)] font-mono">Loading…</span>
+          </div>
+          <div class="flex items-center gap-1.5 text-xs flex-wrap">
+            <select id="benchmarkSheetFilter" onchange="renderBenchmarkLoadout()" class="rounded-lg bg-[var(--card)] border border-[var(--card-border)] px-2 py-1 text-xs">
+              <option value="all" selected>All Sheets</option>
+              <option value="本批73条">本批73条</option>
+              <option value="历史23条">历史23条</option>
+            </select>
+            <select id="benchmarkCategoryFilter" onchange="renderBenchmarkLoadout()" class="rounded-lg bg-[var(--card)] border border-[var(--card-border)] px-2 py-1 text-xs">
+              <option value="all" selected>All Categories</option>
+              <option value="电商">电商</option>
+              <option value="短剧">短剧</option>
+              <option value="视频编辑">视频编辑</option>
+            </select>
+            <input id="benchmarkSearchInput" type="text" oninput="renderBenchmarkLoadout()" placeholder="Filter ID / keyword..." class="w-40 rounded-lg bg-[var(--card)] border border-[var(--card-border)] px-2.5 py-1 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" />
+          </div>
+        </div>
+        <div id="benchmarkLoadoutGrid" class="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-80 overflow-y-auto pr-1 text-xs">
+          <div class="col-span-2 p-3 rounded-xl bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted)]">Loading benchmark presets...</div>
         </div>
       </div>
     </div>
@@ -490,6 +518,7 @@
       audioRefB64: [],
       editingShotIndex: null,
       savedRuns: [],
+      benchmarkCases: [],
     };
 
     function escapeHtml(str) {
@@ -1697,8 +1726,106 @@
         : `Loaded showcase run: ${studio.originalIntent.slice(0, 40)}`);
     }
 
+    // ======================== BENCHMARK PRESETS LOADOUT ========================
+    async function loadBenchmarkPresets() {
+      try {
+        const res = await fetch("/api/benchmarks");
+        const data = await res.json();
+        studio.benchmarkCases = data.cases || [];
+        renderBenchmarkLoadout();
+      } catch (_) {
+        const grid = document.getElementById("benchmarkLoadoutGrid");
+        if (grid) grid.innerHTML = `<div class="col-span-2 p-3 rounded-xl bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted)]">No benchmark presets configured.</div>`;
+      }
+    }
+
+    function renderBenchmarkLoadout() {
+      const grid = document.getElementById("benchmarkLoadoutGrid");
+      const badge = document.getElementById("benchmarkCountBadge");
+      if (!grid) return;
+
+      const sheetVal = document.getElementById("benchmarkSheetFilter")?.value || "all";
+      const catVal = document.getElementById("benchmarkCategoryFilter")?.value || "all";
+      const q = (document.getElementById("benchmarkSearchInput")?.value || "").trim().toLowerCase();
+
+      const filtered = (studio.benchmarkCases || []).filter(c => {
+        if (sheetVal !== "all" && c.sheet !== sheetVal) return false;
+        if (catVal !== "all" && !(c.category || "").includes(catVal)) return false;
+        if (q) {
+          const hay = `${c.case_id} ${c.category} ${c.prompt}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      if (badge) badge.textContent = `${filtered.length} / ${(studio.benchmarkCases || []).length} cases`;
+      if (!filtered.length) {
+        grid.innerHTML = `<div class="col-span-2 p-3 rounded-xl bg-[var(--card)] border border-[var(--card-border)] text-[var(--muted)]">No matching benchmark cases.</div>`;
+        return;
+      }
+
+      grid.innerHTML = filtered.map(c => `
+        <div class="p-3 rounded-xl bg-[var(--card)] border border-[var(--card-border)] hover:border-[var(--primary)] transition flex flex-col justify-between gap-2">
+          <div class="space-y-1">
+            <div class="flex items-center justify-between gap-1.5 flex-wrap">
+              <div class="flex items-center gap-1.5">
+                <span class="font-mono font-bold text-[var(--primary)]">${escapeHtml(c.case_id)}</span>
+                <span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--card-border)] text-[10px]">${escapeHtml(c.category)}</span>
+                <span class="text-[10px] text-[var(--muted)] font-mono">${c.num_shots}s · ${escapeHtml(c.aspect_ratio)} · ${c.ref_count || 0} ref</span>
+              </div>
+              <button type="button" onclick="loadBenchmarkCaseIntoBrief('${escapeHtml(c.case_id)}', this)" class="px-2.5 py-1 rounded-md bg-[var(--primary)]/15 border border-[var(--primary)] text-[var(--primary)] hover:bg-[var(--primary)] hover:text-white font-semibold cursor-pointer transition">
+                Load ↑
+              </button>
+            </div>
+            <p class="text-[var(--muted)] line-clamp-2 leading-snug">${escapeHtml((c.prompt || "").slice(0, 140))}${(c.prompt || "").length > 140 ? "…" : ""}</p>
+          </div>
+          ${(c.ref_urls && c.ref_urls.length) ? `<div class="flex items-center gap-1.5 pt-0.5">${c.ref_urls.slice(0, 4).map(u => `<img src="${escapeHtml(u)}" loading="lazy" class="w-9 h-9 rounded object-cover bg-white border border-[var(--card-border)]" />`).join("")}</div>` : ""}
+        </div>`).join("");
+    }
+
+    async function loadBenchmarkCaseIntoBrief(caseId, btnEl) {
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+      try {
+        const res = await fetch(`/api/benchmarks/${encodeURIComponent(caseId)}/load`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Load failed");
+        const c = data.case || {};
+        const refs = data.references || [];
+
+        document.getElementById("promptInput").value = c.prompt || "";
+        const arSel = document.getElementById("aspectRatioSelect");
+        if (arSel && (c.aspect_ratio === "16:9" || c.aspect_ratio === "9:16")) arSel.value = c.aspect_ratio;
+        const resSel = document.getElementById("resolutionSelect");
+        if (resSel && (c.resolution === "720p" || c.resolution === "1080p" || c.resolution === "360p")) resSel.value = c.resolution;
+        const shotSel = document.getElementById("numShotsSelect");
+        if (shotSel) {
+          const validOpts = Array.from(shotSel.options).map(o => parseInt(o.value, 10));
+          const target = c.num_shots || 3;
+          const nearest = validOpts.reduce((prev, curr) => Math.abs(curr - target) < Math.abs(prev - target) ? curr : prev, 3);
+          shotSel.value = String(nearest);
+        }
+
+        studio.refImagesB64 = refs.map(r => r.image_b64);
+        studio.refMeta = refs.map(r => ({
+          object_label: r.object_label,
+          action: r.action || "BENCHMARK_REF",
+          preview_url: r.preview_url || r.image_b64,
+          image_b64: r.image_b64,
+        }));
+        renderAssetsPanels();
+
+        const landing = document.getElementById("landingView");
+        if (landing) landing.scrollTo({ top: 0, behavior: "smooth" });
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = "✓ Loaded"; setTimeout(() => { btnEl.textContent = "Load ↑"; }, 2000); }
+      } catch (err) {
+        alert(`Failed to load preset ${caseId}: ${err.message}`);
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = "Load ↑"; }
+      }
+    }
+
     // ======================== INITIALIZATION ========================
     window.addEventListener("DOMContentLoaded", async () => {
+      loadBenchmarkPresets();
       await loadSavedRuns();
       const savedSessionId = localStorage.getItem("vidgen_active_session_id");
       if (savedSessionId) {

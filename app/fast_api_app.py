@@ -1833,7 +1833,7 @@ async def delete_run_endpoint(run_id: str):
 
 @app.get("/api/gcs/{bucket_name}/{blob_path:path}")
 async def proxy_gcs_media(bucket_name: str, blob_path: str):
-    """Streams GCS showcase media (MP4/PNG) using server ADC credentials when Public Access Prevention is enforced."""
+    """Streams GCS showcase media (MP4/PNG/JPG) using server ADC credentials when Public Access Prevention is enforced."""
     def _download() -> bytes:
         client = get_storage_client()
         if not client:
@@ -1847,12 +1847,96 @@ async def proxy_gcs_media(bucket_name: str, blob_path: str):
     except Exception as err:
         raise HTTPException(status_code=404, detail=f"GCS media not found: {err}")
 
-    media_type = "video/mp4" if blob_path.endswith(".mp4") else (
-        "image/png" if blob_path.endswith(".png") else "application/octet-stream"
+    lower = blob_path.lower()
+    media_type = (
+        "video/mp4" if lower.endswith(".mp4")
+        else ("image/png" if lower.endswith(".png")
+              else ("image/jpeg" if lower.endswith((".jpg", ".jpeg"))
+                    else ("image/webp" if lower.endswith(".webp") else "application/octet-stream")))
     )
     return Response(
         content=data,
         media_type=media_type,
         headers={"Cache-Control": "no-cache, max-age=0", "Accept-Ranges": "bytes"},
     )
+
+
+def _load_benchmark_catalog() -> List[Dict[str, Any]]:
+    """Loads benchmark preset catalog from local gitignored cache or private GCS bucket."""
+    local_catalog = os.path.abspath("benchmarks/private/accio/catalog.json")
+    if os.path.exists(local_catalog):
+        try:
+            with open(local_catalog, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            return list(data.get("cases") or [])
+        except Exception:
+            pass
+
+    try:
+        from app.tools.gcs_storage import get_default_bucket_name
+        sc = get_storage_client()
+        if sc:
+            bucket_name = get_default_bucket_name()
+            blob = sc.bucket(bucket_name).blob("benchmarks/accio/catalog.json")
+            if blob.exists():
+                data = json.loads(blob.download_as_text())
+                return list(data.get("cases") or [])
+    except Exception as err:
+        print(f"[Benchmark Catalog Notice]: {err}")
+    return []
+
+
+@app.get("/api/benchmarks")
+async def list_benchmarks_endpoint():
+    """Returns selectable benchmark presets for the landing page loadout."""
+    cases = await asyncio.to_thread(_load_benchmark_catalog)
+    return {"total": len(cases), "cases": cases}
+
+
+@app.get("/api/benchmarks/{case_id}/load")
+async def load_benchmark_case_endpoint(case_id: str):
+    """Loads a benchmark case's prompt, params, and base64 reference images for 1-click brief population."""
+    cases = await asyncio.to_thread(_load_benchmark_catalog)
+    matched = next((c for c in cases if c.get("case_id") == case_id), None)
+    if not matched:
+        raise HTTPException(status_code=404, detail=f"Benchmark case '{case_id}' not found.")
+
+    refs_payload: List[Dict[str, Any]] = []
+
+    def _fetch_refs() -> List[Dict[str, Any]]:
+        from app.tools.gcs_storage import get_default_bucket_name
+        out: List[Dict[str, Any]] = []
+        bucket_name = get_default_bucket_name()
+        sc = get_storage_client()
+        for blob_path in (matched.get("ref_blobs") or [])[:6]:
+            fname = os.path.basename(blob_path)
+            ext = os.path.splitext(fname)[1].lower()
+            mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+            raw_bytes: Optional[bytes] = None
+            # Prefer local gitignored copy if running locally
+            local_rel = blob_path.replace("benchmarks/accio/inputs_73/", "benchmarks/private/accio/media_73/inputs_73/").replace("benchmarks/accio/inputs_prev23/", "benchmarks/private/accio/media_23/inputs_prev23/")
+            if os.path.exists(local_rel):
+                with open(local_rel, "rb") as fp:
+                    raw_bytes = fp.read()
+            elif sc:
+                try:
+                    raw_bytes = sc.bucket(bucket_name).blob(blob_path).download_as_bytes()
+                except Exception:
+                    raw_bytes = None
+            if raw_bytes:
+                b64_url = f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('utf-8')}"
+                out.append({
+                    "object_label": os.path.splitext(fname)[0],
+                    "action": "BENCHMARK_REF",
+                    "preview_url": f"/api/gcs/{bucket_name}/{blob_path}",
+                    "image_b64": b64_url,
+                })
+        return out
+
+    refs_payload = await asyncio.to_thread(_fetch_refs)
+    return {
+        "status": "ok",
+        "case": matched,
+        "references": refs_payload,
+    }
 

@@ -315,6 +315,12 @@ def test_autosave_checkpoint_and_resume_ui_and_benchmark_parser(tmp_path):
     html = client.get("/").text
     assert 'id="btnResumeRun"' in html
     assert "resumeAutosavedRun" in html
+    assert 'id="benchmarkLoadoutSection"' in html
+    assert 'id="benchmarkLoadoutGrid"' in html
+
+    b_resp = client.get("/api/benchmarks")
+    assert b_resp.status_code == 200
+    assert "cases" in b_resp.json()
 
     case = normalize_benchmark_case({
         "编号": "S002",
