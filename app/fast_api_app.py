@@ -15,6 +15,8 @@
 import os
 import json
 import base64
+import inspect
+import shutil
 import urllib.request
 import asyncio
 import contextlib
@@ -65,6 +67,8 @@ from app.agents.pipeline import (
     run_adk_agent,
     create_pipeline_agents,
     split_voice_transcript_across_shots,
+    run_pre_production_async,
+    run_production_loop_async,
     run_pipeline_async,
     regenerate_single_shot_async,
     extend_single_shot_async,
@@ -139,8 +143,24 @@ async def get_or_restore_adk_session(session_id: str) -> Optional[Session]:
                 session_id=session_id,
                 state=restored_state
             )
+            if hasattr(adk_session_service, "sessions"):
+                session = adk_session_service.sessions.get("vidgen-omni", {}).get(user_id, {}).get(session.id) or session
 
     return session
+
+
+async def _create_live_adk_session(
+    state: Dict[str, Any],
+    session_id: Optional[str] = None,
+) -> Session:
+    """Creates an ADK session and returns the live stored instance so in-place state mutations persist."""
+    created = await adk_session_service.create_session(
+        app_name="vidgen-omni",
+        user_id="xcyu",
+        session_id=session_id,
+        state=state,
+    )
+    return (await get_or_restore_adk_session(created.id)) or created
 
 
 class GenerateRequest(BaseModel):
@@ -166,9 +186,53 @@ class GenerateRequest(BaseModel):
     auto_preprocess_refs: Optional[bool] = True
     auto_editor_cut: Optional[bool] = True
     auto_director_review: Optional[bool] = True
+    pause_after_preprod: bool = False
+    enable_color_match: bool = True
+    film_grain: float = 0.0
     storyboard: Optional[List[Dict[str, Any]]] = None
     run_id: Optional[str] = None
     session_id: Optional[str] = None
+
+
+class GreenlightRequest(BaseModel):
+    run_id: str
+    session_id: Optional[str] = None
+    style_bible: Optional[str] = None
+    shots: Optional[List[Dict[str, Any]]] = None
+    enable_color_match: bool = True
+    film_grain: float = 0.0
+    draft_mode: bool = False
+    resolution: str = "720p"
+    aspect_ratio: str = "16:9"
+    enable_tts_soundtrack: bool = False
+    enable_lyria_music: bool = False
+    music_prompt: Optional[str] = None
+
+
+class RegenerateAnchorRequest(BaseModel):
+    run_id: Optional[str] = None
+    asset_id: str
+    label: str
+    description: str = ""
+    category: str = "character"
+    style_bible: Optional[str] = None
+    derived_from_asset_id: Optional[str] = None
+
+
+class SelectTakeRequest(BaseModel):
+    run_id: str
+    shot_index: int
+    take_id: str
+    edl: Optional[List[Dict[str, Any]]] = None
+    enable_color_match: bool = True
+    film_grain: float = 0.0
+
+
+class ConformRequest(BaseModel):
+    run_id: str
+    target_resolution: str = "1080p"
+    enable_color_match: bool = True
+    film_grain: float = 0.0
 
 
 class ShotRegenerateRequest(BaseModel):
@@ -223,6 +287,8 @@ class EDLApplyRequest(BaseModel):
     run_id: Optional[str] = None
     edl: List[Dict[str, Any]]
     shots: Optional[List[Dict[str, Any]]] = None
+    enable_color_match: bool = True
+    film_grain: float = 0.0
 
 
 class DirectorReviewRequest(BaseModel):
@@ -279,6 +345,10 @@ class AudioMixRequest(BaseModel):
     voiceover_volume: float = 1.0
     music_volume: float = 0.28
     duck_music_under_vo: bool = True
+    dialogue_gain: float = 1.0
+    ambience_gain: float = 0.85
+    music_gain: float = 0.35
+    normalize_lufs: bool = True
 
 
 @contextlib.asynccontextmanager
@@ -478,6 +548,7 @@ async def read_root():
 
 
 @app.post("/api/pipeline/start")
+@app.post("/api/pipeline/generate")
 async def start_pipeline_endpoint(req: GenerateRequest):
     session_id = req.session_id
 
@@ -509,6 +580,9 @@ async def start_pipeline_endpoint(req: GenerateRequest):
             "auto_preprocess_refs": True if req.auto_preprocess_refs is None else bool(req.auto_preprocess_refs),
             "auto_editor_cut": True if req.auto_editor_cut is None else bool(req.auto_editor_cut),
             "auto_director_review": True if req.auto_director_review is None else bool(req.auto_director_review),
+            "pause_after_preprod": bool(req.pause_after_preprod),
+            "enable_color_match": True if req.enable_color_match is None else bool(req.enable_color_match),
+            "film_grain": float(req.film_grain or 0.0),
             "storyboard": req.storyboard or [],
             "target_run_id": req.run_id,
             "status": "running",
@@ -516,11 +590,9 @@ async def start_pipeline_endpoint(req: GenerateRequest):
             "trajectory_logs": [],
             "result": None
         }
-        adk_session = await adk_session_service.create_session(
-            app_name="vidgen-omni",
-            user_id="xcyu",
+        adk_session = await _create_live_adk_session(
+            state=initial_state,
             session_id=session_id if session_id and session_id not in ["undefined", "null", ""] else None,
-            state=initial_state
         )
         session_id = adk_session.id
     else:
@@ -633,7 +705,13 @@ async def stream_adk_pipeline(session_id: str):
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=1.0)
                     yield f"data: {json.dumps(event)}\n\n"
-                    if event.get("action") in ["COMPLETE_PIPELINE", "PIPELINE_FAILED", "PIPELINE_STOPPED", "PIPELINE_INTERRUPTED"]:
+                    if event.get("action") in [
+                        "COMPLETE_PIPELINE",
+                        "PIPELINE_FAILED",
+                        "PIPELINE_STOPPED",
+                        "PIPELINE_INTERRUPTED",
+                        "AWAITING_GREENLIGHT",
+                    ]:
                         break
                 except asyncio.TimeoutError:
                     yield f": keepalive\n\n"
@@ -643,6 +721,119 @@ async def stream_adk_pipeline(session_id: str):
                 subscribers.remove(queue)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+def _serialize_shot(
+    s: VideoShot,
+    default_duration: int = 10,
+    ts_bust: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Serializes a VideoShot including Take Bin dailies and blocking/lighting metadata."""
+    bust_q = f"?v={ts_bust}" if ts_bust else ""
+    has_local = bool(s.video_path and os.path.exists(s.video_path))
+    takes_list: List[Dict[str, Any]] = []
+    for t in (getattr(s, "takes", None) or []):
+        takes_list.append(t.model_dump() if hasattr(t, "model_dump") else dict(t))
+    return {
+        "shot_index": s.shot_index,
+        "prompt": s.prompt,
+        "screenwriting": s.screenwriting or s.prompt,
+        "spoken_dialogue": s.spoken_dialogue,
+        "evaluation_criteria": s.evaluation_criteria,
+        "mode_override": s.mode_override,
+        "mode_rationale": s.mode_rationale,
+        "duration_sec": s.duration_sec,
+        "screen_direction": getattr(s, "screen_direction", None),
+        "lighting_lens_note": getattr(s, "lighting_lens_note", None),
+        "location_id": getattr(s, "location_id", None),
+        "asset_ids": list(s.asset_ids or []),
+        "raw_duration_sec": s.raw_duration_sec or float(s.duration_sec or default_duration or 10),
+        "quality_score": s.quality_score,
+        "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
+        "transcript_wer": s.transcript_wer,
+        "edit_goal": s.edit_goal,
+        "takes": takes_list,
+        "active_take_id": getattr(s, "active_take_id", None),
+        "video_path": f"/output/shot_{s.shot_index}.mp4{bust_q}" if has_local else None,
+        "video_url": f"/output/shot_{s.shot_index}.mp4{bust_q}" if has_local else None,
+        "frame_path": f"/output/shot_{s.shot_index}_last_frame.png{bust_q}",
+        "frame_url": f"/output/shot_{s.shot_index}_last_frame.png{bust_q}",
+        "status": s.status,
+    }
+
+
+def _serialize_asset(a: Any) -> Dict[str, Any]:
+    """Serializes a ReferenceAsset without raw base64 payload."""
+    return {
+        "asset_id": a.asset_id,
+        "label": a.label,
+        "category": a.category,
+        "description": a.description,
+        "source": a.source,
+        "derived_from_asset_id": a.derived_from_asset_id,
+        "preview_url": a.preview_url,
+    }
+
+
+def _call_stitch_videos_with_edl(
+    clip_map: Dict[int, str],
+    edl_items: List[Dict[str, Any]],
+    output_path: str,
+    enable_color_match: bool = True,
+    film_grain: float = 0.0,
+) -> str:
+    """Calls `stitch_videos_with_edl`, passing color-match/grain kwargs only when supported."""
+    sig = inspect.signature(stitch_videos_with_edl)
+    params = sig.parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    extra: Dict[str, Any] = {}
+    if accepts_kwargs or "enable_color_match" in params:
+        extra["enable_color_match"] = bool(enable_color_match)
+    if accepts_kwargs or "film_grain" in params:
+        extra["film_grain"] = float(film_grain or 0.0)
+    return stitch_videos_with_edl(clip_map, edl_items, output_path, **extra)
+
+
+def _call_mix_soundtrack_into_video(
+    video_path: str,
+    output_path: str,
+    voiceover_wav_path: Optional[str],
+    music_wav_path: Optional[str],
+    video_audio_volume: float,
+    voiceover_volume: float,
+    music_volume: float,
+    duck_music_under_vo: bool,
+    dialogue_gain: float = 1.0,
+    ambience_gain: float = 0.85,
+    music_gain: float = 0.35,
+    normalize_lufs: bool = True,
+) -> str:
+    """Calls `mix_soundtrack_into_video`, passing 3-stem/LUFS kwargs only when supported."""
+    from app.tools.audio_studio import mix_soundtrack_into_video
+
+    sig = inspect.signature(mix_soundtrack_into_video)
+    params = sig.parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    extra: Dict[str, Any] = {}
+    if accepts_kwargs or "dialogue_gain" in params:
+        extra["dialogue_gain"] = float(dialogue_gain)
+    if accepts_kwargs or "ambience_gain" in params:
+        extra["ambience_gain"] = float(ambience_gain)
+    if accepts_kwargs or "music_gain" in params:
+        extra["music_gain"] = float(music_gain)
+    if accepts_kwargs or "normalize_lufs" in params:
+        extra["normalize_lufs"] = bool(normalize_lufs)
+    return mix_soundtrack_into_video(
+        video_path,
+        output_path,
+        voiceover_wav_path,
+        music_wav_path,
+        video_audio_volume,
+        voiceover_volume,
+        music_volume,
+        duck_music_under_vo,
+        **extra,
+    )
 
 
 async def run_adk_pipeline_background(adk_session: Session):
@@ -741,46 +932,15 @@ async def run_adk_pipeline_background(adk_session: Session):
             auto_preprocess_refs=bool(state_dict.get("auto_preprocess_refs", True)),
             auto_editor_cut=bool(state_dict.get("auto_editor_cut", True)),
             auto_director_review=bool(state_dict.get("auto_director_review", True)),
+            pause_after_preprod=bool(state_dict.get("pause_after_preprod", False)),
+            enable_color_match=bool(state_dict.get("enable_color_match", True)),
+            film_grain=float(state_dict.get("film_grain", 0.0) or 0.0),
             storyboard=parsed_sb,
         )
 
         def _serialize_pipeline_shots_and_assets(ps: PipelineState) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-            s_data = [
-                {
-                    "shot_index": s.shot_index,
-                    "prompt": s.prompt,
-                    "screenwriting": s.screenwriting or s.prompt,
-                    "spoken_dialogue": s.spoken_dialogue,
-                    "evaluation_criteria": s.evaluation_criteria,
-                    "mode_override": s.mode_override,
-                    "mode_rationale": s.mode_rationale,
-                    "duration_sec": s.duration_sec,
-                    "asset_ids": list(s.asset_ids or []),
-                    "raw_duration_sec": s.raw_duration_sec or float(s.duration_sec or duration or 10),
-                    "quality_score": s.quality_score,
-                    "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
-                    "transcript_wer": s.transcript_wer,
-                    "edit_goal": s.edit_goal,
-                    "video_path": f"/output/shot_{s.shot_index}.mp4" if (s.video_path and os.path.exists(s.video_path)) else None,
-                    "video_url": f"/output/shot_{s.shot_index}.mp4" if (s.video_path and os.path.exists(s.video_path)) else None,
-                    "frame_path": f"/output/shot_{s.shot_index}_last_frame.png",
-                    "frame_url": f"/output/shot_{s.shot_index}_last_frame.png",
-                    "status": s.status,
-                }
-                for s in ps.shots
-            ]
-            a_lib = [
-                {
-                    "asset_id": a.asset_id,
-                    "label": a.label,
-                    "category": a.category,
-                    "description": a.description,
-                    "source": a.source,
-                    "derived_from_asset_id": a.derived_from_asset_id,
-                    "preview_url": a.preview_url,
-                }
-                for a in (ps.asset_library or [])
-            ]
+            s_data = [_serialize_shot(s, default_duration=duration) for s in ps.shots]
+            a_lib = [_serialize_asset(a) for a in (ps.asset_library or [])]
             return s_data, a_lib
 
         def _schedule_autosave(checkpoint_status: str = "in_progress") -> None:
@@ -836,6 +996,92 @@ async def run_adk_pipeline_background(adk_session: Session):
             if action in ("PLAN_SHOT_ASSETS", "GENERATE_STORYBOARD", "EVALUATE_QUALITY", "UPSCALE_SHOT", "EDITOR_CUT_EDL", "DIRECTOR_FINAL_REVIEW"):
                 _schedule_autosave("in_progress")
 
+        if pipeline_state.pause_after_preprod:
+            pipeline_state = await run_pre_production_async(
+                pipeline_state,
+                output_dir=OUTPUT_DIR,
+                client=client,
+                event_callback=_on_pipeline_event,
+                is_stopped=lambda: state_dict.get("status") == "stopped",
+            )
+            if state_dict.get("status") == "stopped":
+                _schedule_autosave("interrupted")
+                return
+
+            sb_by_num = {sb.scene_number: sb for sb in (pipeline_state.storyboard or [])}
+            if not pipeline_state.shots and pipeline_state.storyboard:
+                pipeline_state.shots = [
+                    VideoShot(
+                        shot_index=sb.scene_number,
+                        prompt=f"{sb.camera_angle} shot: {sb.description}",
+                        screenwriting=f"{sb.camera_angle} shot: {sb.description}",
+                        spoken_dialogue=sb.spoken_dialogue,
+                        evaluation_criteria=sb.evaluation_criteria,
+                        mode_override=sb.mode_override,
+                        mode_rationale=sb.mode_rationale,
+                        duration_sec=max(4, min(15, int(sb.duration_sec or duration or 10))),
+                        raw_duration_sec=float(max(4, min(15, int(sb.duration_sec or duration or 10)))),
+                        screen_direction=getattr(sb, "screen_direction", None),
+                        lighting_lens_note=getattr(sb, "lighting_lens_note", None),
+                        location_id=getattr(sb, "location_id", None),
+                        asset_ids=list(sb.asset_ids or []),
+                        status="awaiting_approval",
+                    )
+                    for sb in pipeline_state.storyboard
+                ]
+            else:
+                for sh in pipeline_state.shots:
+                    sh.status = "awaiting_approval"
+                    sb_match = sb_by_num.get(sh.shot_index)
+                    if sb_match is not None:
+                        if not getattr(sh, "screen_direction", None):
+                            sh.screen_direction = getattr(sb_match, "screen_direction", None)
+                        if not getattr(sh, "lighting_lens_note", None):
+                            sh.lighting_lens_note = getattr(sb_match, "lighting_lens_note", None)
+                        if not getattr(sh, "location_id", None):
+                            sh.location_id = getattr(sb_match, "location_id", None)
+
+            shots_data, asset_lib_serialized = _serialize_pipeline_shots_and_assets(pipeline_state)
+            saved_entry = await asyncio.to_thread(
+                save_run,
+                run_id=target_run_id,
+                original_intent=prompt,
+                num_shots=len(shots_data) or num_shots,
+                mode=valid_mode,
+                stitched_video_path=None,
+                shots=shots_data,
+                trajectory_logs=state_dict.get("trajectory_logs", []),
+                voice_transcript=voice_transcript,
+                aspect_ratio=aspect_ratio,
+                resolution=resolution,
+                duration=duration,
+                output_dir=OUTPUT_DIR,
+                status="awaiting_approval",
+                asset_library=asset_lib_serialized,
+                style_bible=pipeline_state.style_bible,
+            )
+            greenlight_details = {
+                "run_id": target_run_id,
+                "session_id": session_id,
+                "status": "awaiting_approval",
+                "style_bible": pipeline_state.style_bible,
+                "shots": saved_entry.get("shots") or shots_data,
+                "asset_library": saved_entry.get("asset_library") or asset_lib_serialized,
+            }
+            state_dict["status"] = "awaiting_approval"
+            state_dict["result"] = greenlight_details
+            broadcast_log(
+                session_id,
+                {
+                    "step": 2,
+                    "agent": "DirectorAgent",
+                    "action": "AWAITING_GREENLIGHT",
+                    "details": greenlight_details,
+                },
+                state_dict,
+            )
+            return
+
         pipeline_state = await run_pipeline_async(
             pipeline_state,
             output_dir=OUTPUT_DIR,
@@ -866,46 +1112,11 @@ async def run_adk_pipeline_background(adk_session: Session):
                         pass
 
             stitched_filename = os.path.basename(pipeline_state.stitched_video_path)
-            shots_data = [
-                {
-                    "shot_index": s.shot_index,
-                    "prompt": s.prompt,
-                    "screenwriting": s.screenwriting or s.prompt,
-                    "spoken_dialogue": s.spoken_dialogue,
-                    "evaluation_criteria": s.evaluation_criteria,
-                    "mode_override": s.mode_override,
-                    "mode_rationale": s.mode_rationale,
-                    "duration_sec": s.duration_sec,
-                    "asset_ids": list(s.asset_ids or []),
-                    "raw_duration_sec": s.raw_duration_sec or float(s.duration_sec or duration or 10),
-                    "quality_score": s.quality_score,
-                    "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
-                    "transcript_wer": s.transcript_wer,
-                    "edit_goal": s.edit_goal,
-                    "video_path": f"/output/shot_{s.shot_index}.mp4",
-                    "video_url": f"/output/shot_{s.shot_index}.mp4",
-                    "frame_path": f"/output/shot_{s.shot_index}_last_frame.png",
-                    "frame_url": f"/output/shot_{s.shot_index}_last_frame.png",
-                    "status": s.status,
-                }
-                for s in pipeline_state.shots
-            ]
+            shots_data, asset_lib_serialized = _serialize_pipeline_shots_and_assets(pipeline_state)
 
             stitched_dur = _video_stream_duration(pipeline_state.stitched_video_path) if pipeline_state.stitched_video_path else 0.0
             final_dur_str = f"{stitched_dur:.1f}s" if stitched_dur > 0.5 else f"{len(completed_shots) * 10}s"
             edl_serialized = [it.model_dump() for it in (pipeline_state.edl or build_default_edl(pipeline_state))]
-            asset_lib_serialized = [
-                {
-                    "asset_id": a.asset_id,
-                    "label": a.label,
-                    "category": a.category,
-                    "description": a.description,
-                    "source": a.source,
-                    "derived_from_asset_id": a.derived_from_asset_id,
-                    "preview_url": a.preview_url,
-                }
-                for a in (pipeline_state.asset_library or [])
-            ]
             result_summary = {
                 "status": "completed",
                 "run_id": target_run_id,
@@ -913,6 +1124,7 @@ async def run_adk_pipeline_background(adk_session: Session):
                 "draft_mode": draft_mode,
                 "draft_resolution": draft_resolution,
                 "resolution": resolution,
+                "style_bible": pipeline_state.style_bible,
                 "stitched_video": f"/output/{stitched_filename}",
                 "stitched_video_url": f"/output/{stitched_filename}",
                 "stitched_video_path": f"/output/{stitched_filename}",
@@ -1052,6 +1264,8 @@ async def run_shot_regenerate_background(adk_session: Session):
                 if not saved_style_bible:
                     saved_style_bible = matched.get("style_bible")
 
+        from app.state import ShotTake
+
         video_shots: List[VideoShot] = []
         for idx, sm in enumerate(raw_shots):
             s_idx = int(sm.get("shot_index", idx + 1))
@@ -1069,6 +1283,21 @@ async def run_shot_regenerate_background(adk_session: Session):
                     s_mode_ov = state_dict["override_mode"] or None
                 if goal:
                     s_goal = goal
+            takes_models = [
+                t if isinstance(t, ShotTake) else ShotTake(
+                    take_id=str(t.get("take_id") or f"take_{ti + 1}"),
+                    attempt=int(t.get("attempt") or 1),
+                    video_path=t.get("video_path"),
+                    video_url=t.get("video_url"),
+                    quality_score=t.get("quality_score"),
+                    prompt=str(t.get("prompt") or ""),
+                    resolution=str(t.get("resolution") or "720p"),
+                    source=t.get("source") if t.get("source") in ("auto", "remake", "conform", "extend") else "auto",
+                    created_at=t.get("created_at"),
+                )
+                for ti, t in enumerate(sm.get("takes") or [])
+                if isinstance(t, (dict, ShotTake))
+            ]
             video_shots.append(
                 VideoShot(
                     shot_index=s_idx,
@@ -1077,13 +1306,18 @@ async def run_shot_regenerate_background(adk_session: Session):
                     spoken_dialogue=s_dialogue,
                     evaluation_criteria=sm.get("evaluation_criteria"),
                     mode_override=s_mode_ov if s_mode_ov in ("reference", "i2v_chaining", "video_extend", "tpvg_tts") else None,
-                    duration_sec=sm.get("duration_sec"),
+                    duration_sec=max(4, min(15, int(sm.get("duration_sec") or duration or 10))),
+                    screen_direction=sm.get("screen_direction"),
+                    lighting_lens_note=sm.get("lighting_lens_note"),
+                    location_id=sm.get("location_id"),
                     asset_ids=list(sm.get("asset_ids") or sm.get("used_asset_ids") or []),
                     video_path=local_p,
                     quality_score=sm.get("quality_score"),
                     detected_genmedia_issues=list(sm.get("detected_genmedia_issues") or []),
                     transcript_wer=sm.get("transcript_wer"),
                     edit_goal=s_goal,
+                    takes=takes_models,
+                    active_take_id=sm.get("active_take_id"),
                     status="pending" if s_idx == shot_index else sm.get("status", "completed"),
                 )
             )
@@ -1159,26 +1393,7 @@ async def run_shot_regenerate_background(adk_session: Session):
         if state_dict.get("status") != "stopped":
             ts_bust = int(asyncio.get_event_loop().time() * 1000)
             stitched_fn = os.path.basename(pipeline_state.stitched_video_path) if pipeline_state.stitched_video_path else f"output_stitched_{len(pipeline_state.shots) * 10}s.mp4"
-            shots_data = [
-                {
-                    "shot_index": s.shot_index,
-                    "prompt": s.prompt,
-                    "screenwriting": s.screenwriting or s.prompt,
-                    "spoken_dialogue": s.spoken_dialogue,
-                    "evaluation_criteria": s.evaluation_criteria,
-                    "mode_override": s.mode_override,
-                    "quality_score": s.quality_score,
-                    "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
-                    "transcript_wer": s.transcript_wer,
-                    "edit_goal": s.edit_goal,
-                    "video_path": f"/output/shot_{s.shot_index}.mp4?v={ts_bust}",
-                    "video_url": f"/output/shot_{s.shot_index}.mp4?v={ts_bust}",
-                    "frame_path": f"/output/shot_{s.shot_index}_last_frame.png?v={ts_bust}",
-                    "frame_url": f"/output/shot_{s.shot_index}_last_frame.png?v={ts_bust}",
-                    "status": s.status,
-                }
-                for s in pipeline_state.shots
-            ]
+            shots_data = [_serialize_shot(s, default_duration=duration, ts_bust=ts_bust) for s in pipeline_state.shots]
             result_summary = {
                 "status": "completed",
                 "run_id": target_run_id,
@@ -1258,11 +1473,7 @@ async def regenerate_shot_endpoint(req: ShotRegenerateRequest):
         "trajectory_logs": [],
         "result": None,
     }
-    adk_session = await adk_session_service.create_session(
-        app_name="vidgen-omni",
-        user_id="xcyu",
-        state=initial_state,
-    )
+    adk_session = await _create_live_adk_session(state=initial_state)
     task = asyncio.create_task(run_shot_regenerate_background(adk_session))
     active_tasks[adk_session.id] = task
     return {
@@ -1497,6 +1708,8 @@ def _build_state_from_request(
         )
     edl_items: List[EditDecisionItem] = []
     for idx, e in enumerate(edl_raw or [], start=1):
+        raw_offset = float(e.get("audio_offset_sec") or 0.0)
+        clamped_offset = max(-2.0, min(2.0, raw_offset))
         edl_items.append(
             EditDecisionItem(
                 shot_index=int(e.get("shot_index", idx)),
@@ -1505,6 +1718,7 @@ def _build_state_from_request(
                 trim_end_sec=e.get("trim_end_sec"),
                 raw_duration_sec=float(e.get("raw_duration_sec", duration or 10.0)),
                 transition_out=e.get("transition_out") if e.get("transition_out") in ("hard_cut", "crossfade_80ms", "none") else "hard_cut",
+                audio_offset_sec=clamped_offset,
                 action=str(e.get("action") or "KEEP"),
                 editor_note=str(e.get("editor_note") or ""),
             )
@@ -1549,7 +1763,7 @@ async def editor_auto_cut_endpoint(req: EditorAutoRequest):
         out_fn = f"output_stitched_edl_{ts_bust}.mp4"
         out_path = os.path.join(OUTPUT_DIR, out_fn)
         await asyncio.to_thread(
-            stitch_videos_with_edl,
+            _call_stitch_videos_with_edl,
             clip_map,
             [it.model_dump() for it in edl_items],
             out_path,
@@ -1568,7 +1782,7 @@ async def editor_auto_cut_endpoint(req: EditorAutoRequest):
 
 @app.post("/api/pipeline/edl/apply")
 async def apply_edl_endpoint(req: EDLApplyRequest):
-    """Applies a user- or agent-edited EDL (trim In/Out, reorder/swap, transitions) with 0s video-gen."""
+    """Applies a user- or agent-edited EDL (trim In/Out, reorder/swap, transitions, DI color-match/grain) with 0s video-gen."""
     if not req.edl:
         raise HTTPException(status_code=400, detail="EDL list cannot be empty.")
 
@@ -1596,13 +1810,22 @@ async def apply_edl_endpoint(req: EDLApplyRequest):
     ts_bust = int(asyncio.get_event_loop().time() * 1000)
     out_fn = f"output_stitched_edl_{ts_bust}.mp4"
     out_path = os.path.join(OUTPUT_DIR, out_fn)
-    await asyncio.to_thread(stitch_videos_with_edl, clip_map, req.edl, out_path)
+    await asyncio.to_thread(
+        _call_stitch_videos_with_edl,
+        clip_map,
+        req.edl,
+        out_path,
+        req.enable_color_match,
+        req.film_grain,
+    )
     final_dur = _video_stream_duration(out_path)
     stitched_url = await asyncio.to_thread(_persist_stitched_output_url, out_path, out_fn, active_run_id, ts_bust)
 
     return {
         "status": "ok",
         "edl": req.edl,
+        "enable_color_match": req.enable_color_match,
+        "film_grain": req.film_grain,
         "stitched_video": stitched_url,
         "final_duration": f"{final_dur:.1f}s" if final_dur > 0.5 else None,
     }
@@ -2142,8 +2365,6 @@ async def generate_lyria_music_endpoint(req: AudioLyriaRequest):
 @app.post("/api/audio/mix")
 async def mix_audio_soundtrack_endpoint(req: AudioMixRequest):
     """Mixes Gemini 3.8 TTS voiceover and/or Lyria music bed into the master video (0s video gen)."""
-    from app.tools.audio_studio import mix_soundtrack_into_video
-
     active_run_id = req.run_id or req.session_id
     video_p = _resolve_local_media_path(req.stitched_video, "output_stitched_30s.mp4", run_id=active_run_id)
     if not video_p:
@@ -2169,7 +2390,7 @@ async def mix_audio_soundtrack_endpoint(req: AudioMixRequest):
     out_fn = f"output_stitched_mastered_{ts_bust}.mp4"
     out_p = os.path.join(OUTPUT_DIR, out_fn)
     await asyncio.to_thread(
-        mix_soundtrack_into_video,
+        _call_mix_soundtrack_into_video,
         video_p,
         out_p,
         vo_p,
@@ -2178,6 +2399,10 @@ async def mix_audio_soundtrack_endpoint(req: AudioMixRequest):
         req.voiceover_volume,
         req.music_volume,
         req.duck_music_under_vo,
+        req.dialogue_gain,
+        req.ambience_gain,
+        req.music_gain,
+        req.normalize_lufs,
     )
     mastered_url = await asyncio.to_thread(_persist_stitched_output_url, out_p, out_fn, active_run_id, ts_bust)
     return {
@@ -2185,5 +2410,704 @@ async def mix_audio_soundtrack_endpoint(req: AudioMixRequest):
         "stitched_video": mastered_url,
         "voiceover_mixed": bool(vo_p),
         "music_mixed": bool(bgm_p),
+        "dialogue_gain": req.dialogue_gain,
+        "ambience_gain": req.ambience_gain,
+        "music_gain": req.music_gain,
+        "normalize_lufs": req.normalize_lufs,
+    }
+
+
+def _restore_assets_from_dicts(asset_dicts: List[Dict[str, Any]], run_id: Optional[str] = None) -> List[Any]:
+    """Hydrates ReferenceAsset models from saved metadata, recovering PNGs from GCS if needed."""
+    from app.state import ReferenceAsset
+
+    restored: List[ReferenceAsset] = []
+    for a in asset_dicts or []:
+        aid = str(a.get("asset_id") or "ref")
+        safe_id = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in aid.lower())[:40] or "anchor"
+        local_a = _resolve_local_media_path(a.get("preview_url"), f"anchor_{safe_id}.png", run_id=run_id)
+        if not local_a:
+            local_a = _resolve_local_media_path(a.get("preview_url"), f"anchors/anchor_{safe_id}.png", run_id=run_id)
+        b64_data = a.get("image_b64")
+        if not b64_data and local_a and os.path.exists(local_a):
+            with open(local_a, "rb") as fp:
+                b64_data = base64.b64encode(fp.read()).decode("utf-8")
+        restored.append(
+            ReferenceAsset(
+                asset_id=aid,
+                label=str(a.get("label") or aid),
+                category=a.get("category") if a.get("category") in ("character", "product", "prop", "animal", "environment", "other") else "character",
+                description=str(a.get("description") or ""),
+                source=a.get("source") if a.get("source") in ("user_upload", "nano_banana_generated", "nano_banana_variant") else "nano_banana_generated",
+                derived_from_asset_id=a.get("derived_from_asset_id"),
+                image_b64=b64_data,
+                preview_url=a.get("preview_url"),
+            )
+        )
+    return restored
+
+
+def _restore_shots_from_dicts(
+    shot_dicts: List[Dict[str, Any]],
+    default_duration: int = 10,
+    run_id: Optional[str] = None,
+    force_pending: bool = False,
+) -> List[VideoShot]:
+    """Hydrates VideoShot models (including Take Bin, blocking, and lighting metadata)."""
+    from app.state import ShotTake
+
+    restored: List[VideoShot] = []
+    for idx, sh in enumerate(shot_dicts or [], start=1):
+        s_idx = int(sh.get("shot_index", idx))
+        local_clip = None
+        if not force_pending:
+            local_clip = _resolve_local_media_path(
+                sh.get("video_url") or sh.get("gcs_video_url") or sh.get("video_path"),
+                f"shot_{s_idx}.mp4",
+                run_id=run_id,
+            )
+        has_clip = bool(local_clip and os.path.exists(local_clip) and os.path.getsize(local_clip) > 0)
+        prompt_val = sh.get("prompt") or sh.get("screenwriting") or sh.get("description") or f"Shot {s_idx}"
+        screenwriting_val = sh.get("screenwriting") or sh.get("description") or prompt_val
+        dur_val = max(4, min(15, int(sh.get("duration_sec") or default_duration or 10)))
+        mode_ov = sh.get("mode_override")
+        valid_mode_ov = mode_ov if mode_ov in ("reference", "i2v_chaining", "video_extend", "tpvg_tts") else None
+        takes_models: List[ShotTake] = []
+        for t in sh.get("takes") or []:
+            if isinstance(t, ShotTake):
+                takes_models.append(t)
+            elif isinstance(t, dict):
+                takes_models.append(
+                    ShotTake(
+                        take_id=str(t.get("take_id") or f"take_{len(takes_models) + 1}"),
+                        attempt=int(t.get("attempt") or 1),
+                        video_path=t.get("video_path"),
+                        video_url=t.get("video_url"),
+                        quality_score=t.get("quality_score"),
+                        prompt=str(t.get("prompt") or ""),
+                        resolution=str(t.get("resolution") or "720p"),
+                        source=t.get("source") if t.get("source") in ("auto", "remake", "conform", "extend") else "auto",
+                        created_at=t.get("created_at"),
+                    )
+                )
+        restored.append(
+            VideoShot(
+                shot_index=s_idx,
+                prompt=str(prompt_val),
+                screenwriting=str(screenwriting_val),
+                spoken_dialogue=sh.get("spoken_dialogue"),
+                evaluation_criteria=sh.get("evaluation_criteria"),
+                mode_override=valid_mode_ov,
+                mode_rationale=sh.get("mode_rationale"),
+                duration_sec=dur_val,
+                screen_direction=sh.get("screen_direction"),
+                lighting_lens_note=sh.get("lighting_lens_note"),
+                location_id=sh.get("location_id"),
+                asset_ids=list(sh.get("asset_ids") or []),
+                video_path=local_clip if has_clip else None,
+                raw_duration_sec=sh.get("raw_duration_sec") or float(dur_val),
+                quality_score=sh.get("quality_score"),
+                detected_genmedia_issues=list(sh.get("detected_genmedia_issues") or []),
+                transcript_wer=sh.get("transcript_wer"),
+                edit_goal=sh.get("edit_goal"),
+                takes=takes_models,
+                active_take_id=sh.get("active_take_id"),
+                status="pending" if force_pending else ("completed" if has_clip else str(sh.get("status") or "pending")),
+            )
+        )
+    return restored
+
+
+@app.post("/api/pipeline/greenlight")
+async def greenlight_pipeline_endpoint(req: GreenlightRequest):
+    """Approves pre-vis (with user edits to Style Bible / Shots) and runs production loop + post-prod in background."""
+    from app.agents.pipeline import run_production_loop_async
+
+    saved = await asyncio.to_thread(get_saved_runs, OUTPUT_DIR)
+    run = next((r for r in saved if r.get("run_id") == req.run_id), None)
+    existing_sess = await get_or_restore_adk_session(req.session_id or req.run_id)
+    sess_res = (existing_sess.state.get("result") or {}) if existing_sess else {}
+
+    if not run and not existing_sess and not req.shots:
+        raise HTTPException(status_code=404, detail=f"Run '{req.run_id}' not found for greenlight.")
+
+    base_shots = list((run or {}).get("shots") or sess_res.get("shots") or [])
+    base_by_idx = {int(s.get("shot_index", i + 1)): s for i, s in enumerate(base_shots)}
+    merged_shot_dicts: List[Dict[str, Any]] = []
+    if req.shots is not None:
+        for idx, sh in enumerate(req.shots, start=1):
+            s_idx = int(sh.get("shot_index", idx))
+            merged = dict(base_by_idx.get(s_idx, {}))
+            merged.update(sh)
+            if "prompt" not in sh or not sh.get("prompt"):
+                edited_desc = sh.get("screenwriting") or sh.get("description")
+                if edited_desc:
+                    merged["prompt"] = edited_desc
+                    merged["screenwriting"] = edited_desc
+            elif "screenwriting" not in sh and sh.get("prompt"):
+                merged["screenwriting"] = sh["prompt"]
+            merged["shot_index"] = s_idx
+            merged_shot_dicts.append(merged)
+    else:
+        merged_shot_dicts = base_shots
+
+    if not merged_shot_dicts:
+        raise HTTPException(status_code=400, detail="No shots provided or found to greenlight.")
+
+    default_dur = int((run or {}).get("duration") or (existing_sess.state.get("duration") if existing_sess else 10) or 10)
+    restored_shots = _restore_shots_from_dicts(
+        merged_shot_dicts,
+        default_duration=default_dur,
+        run_id=req.run_id,
+        force_pending=True,
+    )
+    raw_assets = list((run or {}).get("asset_library") or sess_res.get("asset_library") or [])
+    restored_assets = _restore_assets_from_dicts(raw_assets, run_id=req.run_id)
+
+    effective_style_bible = (
+        req.style_bible
+        if req.style_bible is not None
+        else ((run or {}).get("style_bible") or sess_res.get("style_bible"))
+    )
+    original_intent = (run or {}).get("original_intent") or (existing_sess.state.get("original_intent") if existing_sess else "") or "Video commercial"
+    raw_mode = (run or {}).get("mode") or (existing_sess.state.get("mode") if existing_sess else "auto") or "auto"
+    valid_mode = raw_mode if raw_mode in ("auto", "reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts") else "auto"
+    voice_transcript = (run or {}).get("voice_transcript") or (existing_sess.state.get("voice_transcript") if existing_sess else None)
+
+    initial_state = {
+        "original_intent": original_intent,
+        "num_shots": len(restored_shots),
+        "mode": valid_mode,
+        "aspect_ratio": req.aspect_ratio or (run or {}).get("aspect_ratio") or "16:9",
+        "resolution": req.resolution or (run or {}).get("resolution") or "720p",
+        "draft_mode": bool(req.draft_mode),
+        "draft_resolution": "360p",
+        "duration": default_dur,
+        "max_attempts": int((existing_sess.state.get("max_attempts") if existing_sess else 2) or 2),
+        "voice_transcript": voice_transcript,
+        "enable_color_match": bool(req.enable_color_match),
+        "film_grain": float(req.film_grain or 0.0),
+        "enable_tts_soundtrack": bool(req.enable_tts_soundtrack),
+        "enable_lyria_music": bool(req.enable_lyria_music),
+        "music_prompt": req.music_prompt,
+        "target_run_id": req.run_id,
+        "status": "running",
+        "step": 4,
+        "trajectory_logs": list((run or {}).get("trajectory_logs") or (existing_sess.state.get("trajectory_logs") if existing_sess else []) or []),
+        "result": None,
+    }
+    adk_session = await _create_live_adk_session(state=initial_state)
+    sess_id = adk_session.id
+
+    async def _greenlight_worker() -> None:
+        st_dict = adk_session.state
+        ps = PipelineState(
+            original_intent=original_intent,
+            num_shots=len(restored_shots),
+            mode=valid_mode,
+            aspect_ratio=initial_state["aspect_ratio"],
+            resolution=initial_state["resolution"],
+            draft_mode=initial_state["draft_mode"],
+            duration=default_dur,
+            max_attempts=initial_state["max_attempts"],
+            voice_transcript=voice_transcript,
+            tts_model=(existing_sess.state.get("tts_model") if existing_sess else None) or "gemini-3.8-flash-tts",
+            tts_voice=(existing_sess.state.get("tts_voice") if existing_sess else None) or "Kore",
+            tts_style=(existing_sess.state.get("tts_style") if existing_sess else None) or "",
+            enable_tts_soundtrack=bool(req.enable_tts_soundtrack),
+            enable_lyria_music=bool(req.enable_lyria_music),
+            music_prompt=req.music_prompt,
+            enable_color_match=bool(req.enable_color_match),
+            film_grain=float(req.film_grain or 0.0),
+            asset_library=restored_assets,
+            reference_assets_b64=[a.image_b64 for a in restored_assets if a.image_b64][:6],
+            style_bible=effective_style_bible,
+            shots=restored_shots,
+        )
+
+        broadcast_log(
+            sess_id,
+            {
+                "step": 4,
+                "agent": "DirectorAgent",
+                "action": "GREENLIGHT_APPROVED",
+                "details": {
+                    "run_id": req.run_id,
+                    "style_bible": effective_style_bible,
+                    "shots_count": len(restored_shots),
+                },
+            },
+            st_dict,
+        )
+
+        def _on_ev(ev: Dict[str, Any]) -> None:
+            act = ev.get("action", "PIPELINE_EVENT")
+            broadcast_log(
+                sess_id,
+                {"step": 6, "agent": ev.get("agent", "OrchestratorAgent"), "action": act, "details": ev.get("details") or {}},
+                st_dict,
+            )
+
+        try:
+            client = get_genai_client()
+            ps = await run_production_loop_async(
+                state=ps,
+                output_dir=OUTPUT_DIR,
+                client=client,
+                event_callback=_on_ev,
+                is_stopped=lambda: st_dict.get("status") == "stopped",
+            )
+            if st_dict.get("status") == "stopped":
+                return
+
+            s_final = [_serialize_shot(s, default_duration=default_dur) for s in ps.shots]
+            a_final = [_serialize_asset(a) for a in (ps.asset_library or [])]
+            edl_final = [it.model_dump() for it in (ps.edl or build_default_edl(ps))]
+            stitched_fn = os.path.basename(ps.stitched_video_path) if ps.stitched_video_path else None
+            stitched_dur = _video_stream_duration(ps.stitched_video_path) if ps.stitched_video_path else 0.0
+            final_dur_str = f"{stitched_dur:.1f}s" if stitched_dur > 0.5 else f"{len(s_final) * default_dur}s"
+
+            saved_final = await asyncio.to_thread(
+                save_run,
+                run_id=req.run_id,
+                original_intent=ps.original_intent,
+                num_shots=len(ps.shots),
+                mode=ps.mode,
+                stitched_video_path=ps.stitched_video_path,
+                shots=s_final,
+                trajectory_logs=st_dict.get("trajectory_logs", []),
+                voice_transcript=ps.voice_transcript,
+                aspect_ratio=ps.aspect_ratio,
+                resolution=ps.resolution,
+                duration=ps.duration,
+                output_dir=OUTPUT_DIR,
+                master_quality_report=ps.master_quality_report,
+                status="completed",
+                asset_library=a_final,
+                edl=edl_final,
+                director_review_report=ps.director_review_report,
+                style_bible=ps.style_bible,
+            )
+            stitched_url = saved_final.get("stitched_video_url") or (f"/output/{stitched_fn}" if stitched_fn else None)
+            res_summary = {
+                "status": "completed",
+                "run_id": req.run_id,
+                "mode": ps.mode,
+                "draft_mode": ps.draft_mode,
+                "resolution": ps.resolution,
+                "style_bible": ps.style_bible,
+                "stitched_video": stitched_url,
+                "stitched_video_url": stitched_url,
+                "stitched_video_path": f"/output/{stitched_fn}" if stitched_fn else None,
+                "final_duration": final_dur_str,
+                "shots": saved_final.get("shots") or s_final,
+                "asset_library": saved_final.get("asset_library") or a_final,
+                "edl": edl_final,
+                "master_quality_report": ps.master_quality_report,
+                "director_review_report": ps.director_review_report,
+            }
+            st_dict["status"] = "completed"
+            st_dict["result"] = res_summary
+            broadcast_log(sess_id, {"step": 9, "agent": "OrchestratorAgent", "action": "COMPLETE_PIPELINE", "details": res_summary}, st_dict)
+        except Exception as err:
+            import traceback
+            traceback.print_exc()
+            st_dict["status"] = "failed"
+            st_dict["error"] = str(err)
+            broadcast_log(sess_id, {"step": 0, "agent": "OrchestratorAgent", "action": "PIPELINE_FAILED", "details": {"error": str(err)}}, st_dict)
+
+    task = asyncio.create_task(_greenlight_worker())
+    active_tasks[sess_id] = task
+    return {
+        "session_id": sess_id,
+        "run_id": req.run_id,
+        "status": "running",
+        "total_shots": len(restored_shots),
+    }
+
+
+@app.post("/api/assets/regenerate")
+async def regenerate_asset_anchor_endpoint(req: RegenerateAnchorRequest):
+    """Regenerates a single Nano Banana identity anchor or location plate and updates saved run metadata."""
+    from app.tools.reference_prep import generate_anchor_with_nanobanana
+    from app.tools.gcs_storage import ensure_gcs_bucket, gcs_proxy_url, get_default_bucket_name, upload_file_to_gcs
+
+    saved_runs = await asyncio.to_thread(get_saved_runs, OUTPUT_DIR) if req.run_id else []
+    matched_run = next((r for r in saved_runs if r.get("run_id") == req.run_id), None)
+
+    effective_style_bible = req.style_bible if req.style_bible is not None else (matched_run or {}).get("style_bible")
+    base_anchor_b64: Optional[str] = None
+    if req.derived_from_asset_id:
+        safe_base = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in req.derived_from_asset_id.lower())[:40] or "anchor"
+        base_asset_meta = next(
+            (a for a in ((matched_run or {}).get("asset_library") or []) if a.get("asset_id") == req.derived_from_asset_id),
+            {},
+        )
+        base_local = _resolve_local_media_path(base_asset_meta.get("preview_url"), f"anchor_{safe_base}.png", run_id=req.run_id)
+        if base_local and os.path.exists(base_local):
+            with open(base_local, "rb") as fp:
+                base_anchor_b64 = base64.b64encode(fp.read()).decode("utf-8")
+
+    img_bytes = await asyncio.to_thread(
+        generate_anchor_with_nanobanana,
+        label=req.label,
+        description=req.description,
+        category=req.category or "character",
+        base_anchor_b64=base_anchor_b64,
+        aspect_ratio="1:1",
+        style_bible=effective_style_bible,
+    )
+
+    safe_id = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in req.asset_id.lower())[:40] or "anchor"
+    fn = f"anchor_{safe_id}.png"
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    local_path = os.path.join(OUTPUT_DIR, fn)
+    with open(local_path, "wb") as fp:
+        fp.write(img_bytes)
+
+    ts_bust = int(asyncio.get_event_loop().time() * 1000)
+    preview_url = f"/output/{fn}?v={ts_bust}"
+    if req.run_id:
+        try:
+            sc = get_storage_client()
+            if sc:
+                bucket = ensure_gcs_bucket(sc, get_default_bucket_name())
+                a_blob = f"showcase/{req.run_id}/anchors/{fn}"
+                if bucket and upload_file_to_gcs(bucket, local_path, a_blob):
+                    preview_url = f"{gcs_proxy_url(bucket.name, a_blob)}?v={ts_bust}"
+        except Exception:
+            pass
+
+    asset_dict = {
+        "asset_id": req.asset_id,
+        "label": req.label,
+        "category": req.category or "character",
+        "description": req.description,
+        "source": "nano_banana_variant" if req.derived_from_asset_id else "nano_banana_generated",
+        "derived_from_asset_id": req.derived_from_asset_id,
+        "preview_url": preview_url,
+    }
+
+    if matched_run and req.run_id:
+        existing_lib = list(matched_run.get("asset_library") or [])
+        updated_lib: List[Dict[str, Any]] = []
+        replaced = False
+        for item in existing_lib:
+            if item.get("asset_id") == req.asset_id:
+                updated_lib.append(asset_dict)
+                replaced = True
+            else:
+                updated_lib.append(item)
+        if not replaced:
+            updated_lib.append(asset_dict)
+
+        stitched_p = matched_run.get("stitched_video_path")
+        if stitched_p and not os.path.isabs(stitched_p):
+            stitched_p = os.path.join(OUTPUT_DIR, os.path.basename(stitched_p))
+        await asyncio.to_thread(
+            save_run,
+            run_id=req.run_id,
+            original_intent=matched_run.get("original_intent", ""),
+            num_shots=int(matched_run.get("num_shots") or len(matched_run.get("shots") or []) or 3),
+            mode=matched_run.get("mode", "auto"),
+            stitched_video_path=stitched_p if (stitched_p and os.path.exists(stitched_p)) else None,
+            shots=matched_run.get("shots") or [],
+            trajectory_logs=matched_run.get("trajectory_logs") or [],
+            voice_transcript=matched_run.get("voice_transcript"),
+            aspect_ratio=matched_run.get("aspect_ratio", "16:9"),
+            resolution=matched_run.get("resolution", "720p"),
+            duration=int(matched_run.get("duration") or 10),
+            output_dir=OUTPUT_DIR,
+            master_quality_report=matched_run.get("master_quality_report"),
+            status=matched_run.get("status", "awaiting_approval"),
+            asset_library=updated_lib,
+            edl=matched_run.get("edl") or [],
+            director_review_report=matched_run.get("director_review_report"),
+            style_bible=effective_style_bible,
+        )
+
+    return {"status": "ok", "asset": asset_dict}
+
+
+@app.post("/api/pipeline/shot/select_take")
+async def select_shot_take_endpoint(req: SelectTakeRequest):
+    """Selects a take from a shot's Take Bin ('Dailies'), activates it, and re-stitches the master."""
+    saved_runs = await asyncio.to_thread(get_saved_runs, OUTPUT_DIR)
+    matched_run = next((r for r in saved_runs if r.get("run_id") == req.run_id), None)
+    shots_list: List[Dict[str, Any]] = [dict(s) for s in (matched_run.get("shots") or [])] if matched_run else []
+
+    target_shot = next((s for s in shots_list if int(s.get("shot_index", 0)) == req.shot_index), None)
+    take_meta: Dict[str, Any] = {}
+    if target_shot:
+        for t in target_shot.get("takes") or []:
+            if isinstance(t, dict) and t.get("take_id") == req.take_id:
+                take_meta = t
+                break
+
+    fallback_take_fn = f"shot_{req.shot_index}_{req.take_id}.mp4"
+    take_local = _resolve_local_media_path(
+        take_meta.get("video_url") or take_meta.get("gcs_video_url") or take_meta.get("video_path"),
+        fallback_take_fn,
+        run_id=req.run_id,
+    )
+    if not take_local or not os.path.exists(take_local):
+        raise HTTPException(status_code=404, detail=f"Take '{req.take_id}' for shot #{req.shot_index} not found.")
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    active_clip_path = os.path.join(OUTPUT_DIR, f"shot_{req.shot_index}.mp4")
+    if os.path.abspath(take_local) != os.path.abspath(active_clip_path):
+        shutil.copyfile(take_local, active_clip_path)
+
+    ts_bust = int(asyncio.get_event_loop().time() * 1000)
+    if target_shot is None:
+        target_shot = {"shot_index": req.shot_index, "prompt": take_meta.get("prompt") or f"Shot {req.shot_index}", "status": "completed"}
+        shots_list.append(target_shot)
+
+    target_shot["active_take_id"] = req.take_id
+    target_shot["video_path"] = f"/output/shot_{req.shot_index}.mp4"
+    target_shot["video_url"] = f"/output/shot_{req.shot_index}.mp4?v={ts_bust}"
+    if take_meta.get("quality_score") is not None:
+        target_shot["quality_score"] = take_meta["quality_score"]
+    if take_meta.get("prompt"):
+        target_shot["prompt"] = take_meta["prompt"]
+    clip_dur = _video_stream_duration(active_clip_path)
+    if clip_dur > 0.5:
+        target_shot["raw_duration_sec"] = round(clip_dur, 2)
+    target_shot["status"] = "completed"
+
+    clip_map: Dict[int, str] = {}
+    for sh in shots_list:
+        s_idx = int(sh.get("shot_index", 1))
+        if s_idx == req.shot_index:
+            clip_map[s_idx] = active_clip_path
+        else:
+            p = _resolve_local_media_path(
+                sh.get("video_url") or sh.get("gcs_video_url") or sh.get("video_path"),
+                f"shot_{s_idx}.mp4",
+                run_id=req.run_id,
+            )
+            if p and os.path.exists(p):
+                clip_map[s_idx] = p
+
+    raw_edl = req.edl if req.edl else ((matched_run or {}).get("edl") or [])
+    edl_items = [e for e in raw_edl if int(e.get("shot_index", 0)) in clip_map]
+    if not edl_items:
+        sorted_idxs = sorted(clip_map.keys())
+        edl_items = [
+            {
+                "shot_index": s_idx,
+                "order": i + 1,
+                "trim_start_sec": 0.0,
+                "trim_end_sec": None,
+                "transition_out": "hard_cut" if i < len(sorted_idxs) - 1 else "none",
+            }
+            for i, s_idx in enumerate(sorted_idxs)
+        ]
+
+    out_fn = f"output_stitched_edl_{ts_bust}.mp4"
+    out_path = os.path.join(OUTPUT_DIR, out_fn)
+    await asyncio.to_thread(
+        _call_stitch_videos_with_edl,
+        clip_map,
+        edl_items,
+        out_path,
+        req.enable_color_match,
+        req.film_grain,
+    )
+
+    saved_entry = await asyncio.to_thread(
+        save_run,
+        run_id=req.run_id,
+        original_intent=(matched_run or {}).get("original_intent", ""),
+        num_shots=int((matched_run or {}).get("num_shots") or len(shots_list) or 1),
+        mode=(matched_run or {}).get("mode", "auto"),
+        stitched_video_path=out_path,
+        shots=shots_list,
+        trajectory_logs=(matched_run or {}).get("trajectory_logs") or [],
+        voice_transcript=(matched_run or {}).get("voice_transcript"),
+        aspect_ratio=(matched_run or {}).get("aspect_ratio", "16:9"),
+        resolution=(matched_run or {}).get("resolution", "720p"),
+        duration=int((matched_run or {}).get("duration") or 10),
+        output_dir=OUTPUT_DIR,
+        master_quality_report=(matched_run or {}).get("master_quality_report"),
+        status=(matched_run or {}).get("status", "completed"),
+        asset_library=(matched_run or {}).get("asset_library") or [],
+        edl=edl_items,
+        director_review_report=(matched_run or {}).get("director_review_report"),
+        style_bible=(matched_run or {}).get("style_bible"),
+    )
+    stitched_url = saved_entry.get("stitched_video_url") or await asyncio.to_thread(
+        _persist_stitched_output_url, out_path, out_fn, req.run_id, ts_bust
+    )
+    if "?" not in stitched_url:
+        stitched_url = f"{stitched_url}?v={ts_bust}"
+
+    return {
+        "status": "ok",
+        "run_id": req.run_id,
+        "shot_index": req.shot_index,
+        "active_take_id": req.take_id,
+        "stitched_video_url": stitched_url,
+        "stitched_video": stitched_url,
+        "shots": saved_entry.get("shots") or shots_list,
+    }
+
+
+@app.post("/api/pipeline/conform")
+async def conform_pipeline_endpoint(req: ConformRequest):
+    """Offline -> Online Conform: upscales kept EDL shots to target HD resolution and re-stitches in background."""
+    from app.agents.pipeline import conform_edl_shots_to_hd_async
+
+    saved_runs = await asyncio.to_thread(get_saved_runs, OUTPUT_DIR)
+    matched_run = next((r for r in saved_runs if r.get("run_id") == req.run_id), None)
+    existing_sess = await get_or_restore_adk_session(req.run_id)
+    sess_res = (existing_sess.state.get("result") or {}) if existing_sess else {}
+
+    if not matched_run and not existing_sess:
+        raise HTTPException(status_code=404, detail=f"Run '{req.run_id}' not found for conform.")
+
+    raw_shots = list((matched_run or {}).get("shots") or sess_res.get("shots") or [])
+    if not raw_shots:
+        raise HTTPException(status_code=400, detail="No shots found in run to conform.")
+
+    default_dur = int((matched_run or {}).get("duration") or (existing_sess.state.get("duration") if existing_sess else 10) or 10)
+    restored_shots = _restore_shots_from_dicts(raw_shots, default_duration=default_dur, run_id=req.run_id)
+    raw_edl = list((matched_run or {}).get("edl") or sess_res.get("edl") or [])
+    edl_models = [
+        EditDecisionItem(
+            shot_index=int(e.get("shot_index", idx)),
+            order=int(e.get("order", idx)),
+            trim_start_sec=float(e.get("trim_start_sec", 0.0)),
+            trim_end_sec=e.get("trim_end_sec"),
+            raw_duration_sec=float(e.get("raw_duration_sec", default_dur)),
+            transition_out=e.get("transition_out") if e.get("transition_out") in ("hard_cut", "crossfade_80ms", "none") else "hard_cut",
+            audio_offset_sec=max(-2.0, min(2.0, float(e.get("audio_offset_sec") or 0.0))),
+            action=str(e.get("action") or "KEEP"),
+            editor_note=str(e.get("editor_note") or ""),
+        )
+        for idx, e in enumerate(raw_edl, start=1)
+    ]
+    raw_assets = list((matched_run or {}).get("asset_library") or sess_res.get("asset_library") or [])
+    restored_assets = _restore_assets_from_dicts(raw_assets, run_id=req.run_id)
+
+    original_intent = (matched_run or {}).get("original_intent") or (existing_sess.state.get("original_intent") if existing_sess else "") or "Video commercial"
+    raw_mode = (matched_run or {}).get("mode") or (existing_sess.state.get("mode") if existing_sess else "auto") or "auto"
+    valid_mode = raw_mode if raw_mode in ("auto", "reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts") else "auto"
+
+    initial_state = {
+        "original_intent": original_intent,
+        "num_shots": len(restored_shots),
+        "mode": valid_mode,
+        "aspect_ratio": (matched_run or {}).get("aspect_ratio") or "16:9",
+        "resolution": req.target_resolution,
+        "draft_mode": False,
+        "duration": default_dur,
+        "target_run_id": req.run_id,
+        "status": "running",
+        "step": 8,
+        "trajectory_logs": list((matched_run or {}).get("trajectory_logs") or []),
+        "result": None,
+    }
+    adk_session = await _create_live_adk_session(state=initial_state)
+    sess_id = adk_session.id
+
+    async def _conform_worker() -> None:
+        st_dict = adk_session.state
+        ps = PipelineState(
+            original_intent=original_intent,
+            num_shots=len(restored_shots),
+            mode=valid_mode,
+            aspect_ratio=initial_state["aspect_ratio"],
+            resolution=req.target_resolution,
+            draft_resolution=str((matched_run or {}).get("resolution") or "360p"),
+            duration=default_dur,
+            enable_color_match=bool(req.enable_color_match),
+            film_grain=float(req.film_grain or 0.0),
+            style_bible=(matched_run or {}).get("style_bible") or sess_res.get("style_bible"),
+            asset_library=restored_assets,
+            shots=restored_shots,
+            edl=edl_models,
+        )
+
+        def _on_ev(ev: Dict[str, Any]) -> None:
+            act = ev.get("action", "CONFORM_EVENT")
+            broadcast_log(
+                sess_id,
+                {"step": 8, "agent": ev.get("agent", "GeminiOmniUpscaler"), "action": act, "details": ev.get("details") or {}},
+                st_dict,
+            )
+
+        try:
+            client = get_genai_client()
+            ps = await conform_edl_shots_to_hd_async(
+                state=ps,
+                output_dir=OUTPUT_DIR,
+                target_resolution=req.target_resolution,
+                client=client,
+                event_callback=_on_ev,
+                is_stopped=lambda: st_dict.get("status") == "stopped",
+            )
+            if st_dict.get("status") == "stopped":
+                return
+
+            ts_bust = int(asyncio.get_event_loop().time() * 1000)
+            s_final = [_serialize_shot(s, default_duration=default_dur, ts_bust=ts_bust) for s in ps.shots]
+            a_final = [_serialize_asset(a) for a in (ps.asset_library or [])]
+            edl_final = [it.model_dump() for it in (ps.edl or build_default_edl(ps))]
+            stitched_fn = os.path.basename(ps.stitched_video_path) if ps.stitched_video_path else None
+            stitched_dur = _video_stream_duration(ps.stitched_video_path) if ps.stitched_video_path else 0.0
+            final_dur_str = f"{stitched_dur:.1f}s" if stitched_dur > 0.5 else f"{len(s_final) * default_dur}s"
+
+            saved_final = await asyncio.to_thread(
+                save_run,
+                run_id=req.run_id,
+                original_intent=ps.original_intent,
+                num_shots=len(ps.shots),
+                mode=ps.mode,
+                stitched_video_path=ps.stitched_video_path,
+                shots=s_final,
+                trajectory_logs=st_dict.get("trajectory_logs", []),
+                voice_transcript=(matched_run or {}).get("voice_transcript"),
+                aspect_ratio=ps.aspect_ratio,
+                resolution=req.target_resolution,
+                duration=ps.duration,
+                output_dir=OUTPUT_DIR,
+                master_quality_report=(matched_run or {}).get("master_quality_report"),
+                status="completed",
+                asset_library=a_final,
+                edl=edl_final,
+                director_review_report=(matched_run or {}).get("director_review_report"),
+                style_bible=ps.style_bible,
+            )
+            stitched_url = saved_final.get("stitched_video_url") or (f"/output/{stitched_fn}?v={ts_bust}" if stitched_fn else None)
+            res_summary = {
+                "status": "completed",
+                "run_id": req.run_id,
+                "resolution": req.target_resolution,
+                "stitched_video": stitched_url,
+                "stitched_video_url": stitched_url,
+                "stitched_video_path": f"/output/{stitched_fn}?v={ts_bust}" if stitched_fn else None,
+                "final_duration": final_dur_str,
+                "shots": saved_final.get("shots") or s_final,
+                "asset_library": saved_final.get("asset_library") or a_final,
+                "edl": edl_final,
+            }
+            st_dict["status"] = "completed"
+            st_dict["result"] = res_summary
+            broadcast_log(sess_id, {"step": 9, "agent": "OrchestratorAgent", "action": "COMPLETE_PIPELINE", "details": res_summary}, st_dict)
+        except Exception as err:
+            import traceback
+            traceback.print_exc()
+            st_dict["status"] = "failed"
+            st_dict["error"] = str(err)
+            broadcast_log(sess_id, {"step": 0, "agent": "OrchestratorAgent", "action": "PIPELINE_FAILED", "details": {"error": str(err)}}, st_dict)
+
+    task = asyncio.create_task(_conform_worker())
+    active_tasks[sess_id] = task
+    return {
+        "session_id": sess_id,
+        "run_id": req.run_id,
+        "status": "running",
+        "target_resolution": req.target_resolution,
     }
 
