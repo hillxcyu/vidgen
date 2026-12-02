@@ -41,7 +41,7 @@ from app.tools.stitcher import stitch_videos
 from app.state import PipelineState, VideoShot, StoryboardEntry
 
 
-MODEL = os.getenv("ORCHESTRATOR_MODEL", "gemini-3.8-flash")
+MODEL = os.getenv("ORCHESTRATOR_MODEL", "gemini-4-hydrogen")
 OUTPUT_DIR = os.getenv("VIDGEN_OUTPUT_DIR", "/tmp/vidgen_output")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
