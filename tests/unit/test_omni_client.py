@@ -322,3 +322,33 @@ def test_generate_omni_clip_sanitizes_data_uri_and_rejects_corrupt_or_urls():
     assert sent_parts[2]["mime_type"] == "audio/wav"
 
 
+def test_generate_omni_clip_auto_disables_tpvg_when_audio_input_unsupported():
+    import base64
+    from app.tools.omni_client import is_tpvg_audio_available, reset_tpvg_audio_availability
+
+    reset_tpvg_audio_availability()
+    img_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+    wav_b64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVE").decode("ascii")
+
+    omni_client = MagicMock()
+    omni_client.interactions.create.side_effect = [
+        RuntimeError("Error code: 400 - {'error': {'message': 'Unable to submit request because This model does not support audio input.', 'code': 'invalid_request'}}"),
+        MagicMock(output=b"fallback_no_audio_bytes"),
+    ]
+    try:
+        out = generate_omni_clip(
+            prompt="walks in loft",
+            task="reference_to_video",
+            reference_images_b64=[img_b64],
+            reference_audio_b64=[wav_b64],
+            client=omni_client,
+        )
+        assert out == b"fallback_no_audio_bytes"
+        assert omni_client.interactions.create.call_count == 2
+        retry_types = [p["type"] for p in omni_client.interactions.create.call_args_list[1].kwargs["input"]]
+        assert retry_types == ["text", "image"]
+        assert is_tpvg_audio_available() is False
+    finally:
+        reset_tpvg_audio_availability()
+
+

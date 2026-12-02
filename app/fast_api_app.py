@@ -1072,7 +1072,7 @@ async def run_shot_regenerate_background(adk_session: Session):
                     evaluation_criteria=sm.get("evaluation_criteria"),
                     mode_override=s_mode_ov if s_mode_ov in ("reference", "i2v_chaining", "video_extend", "tpvg_tts") else None,
                     duration_sec=sm.get("duration_sec"),
-                    used_asset_ids=list(sm.get("used_asset_ids") or []),
+                    asset_ids=list(sm.get("asset_ids") or sm.get("used_asset_ids") or []),
                     video_path=local_p,
                     quality_score=sm.get("quality_score"),
                     detected_genmedia_issues=list(sm.get("detected_genmedia_issues") or []),

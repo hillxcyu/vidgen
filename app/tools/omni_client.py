@@ -9,6 +9,21 @@ import numpy as np
 from google import genai
 from app.config import get_genai_client, Config
 
+# Runtime latch flipped automatically if the current GCP project/model returns
+# "This model does not support audio input" (TPVG not allowlisted).
+_TPVG_AUDIO_UNSUPPORTED: bool = False
+
+
+def is_tpvg_audio_available() -> bool:
+    """Returns True only when TPVG audio-reference input is enabled and not rejected by the backend."""
+    return bool(Config.TPVG_AUDIO_INPUT_ENABLED) and not _TPVG_AUDIO_UNSUPPORTED
+
+
+def reset_tpvg_audio_availability() -> None:
+    """Resets the runtime TPVG capability latch (primarily for tests)."""
+    global _TPVG_AUDIO_UNSUPPORTED
+    _TPVG_AUDIO_UNSUPPORTED = False
+
 
 def _sanitize_b64_media(raw: Optional[str], default_mime: str) -> Optional[Tuple[str, str]]:
     """Strips data-URI prefixes & whitespace and returns canonical `(clean_b64, mime_type)` for Omni API.
@@ -90,7 +105,7 @@ def build_omni_control_string(
     # so Gemini Omni Flash strictly chains/extends from the source media instead of switching to R2V (<IMAGE_REF_0>).
     raw_refs = reference_images_b64 if reference_images_b64 is not None else reference_assets_b64
     ref_imgs = None if (input_image_b64 or input_video_b64) else raw_refs
-    ref_auds = reference_audio_b64 or []
+    ref_auds = [] if _TPVG_AUDIO_UNSUPPORTED else (reference_audio_b64 or [])
     mmc_parts = []
     source_tags = []
     ref_tags = []
@@ -242,7 +257,7 @@ def generate_omni_clip(
         effective_task = "reference_to_video"
     else:
         effective_task = None
-    ref_auds = reference_audio_b64 or []
+    ref_auds = [] if _TPVG_AUDIO_UNSUPPORTED else (reference_audio_b64 or [])
     # Format full control string according to Google Omni / Video Station specification
     formatted_prompt = build_omni_control_string(
         prompt=prompt,
@@ -378,6 +393,37 @@ def generate_omni_clip(
         except Exception as err:
             err_s = str(err)
             err_l = err_s.lower()
+            if (
+                any(p.get("type") == "audio" for p in payload)
+                and (
+                    "does not support audio input" in err_l
+                    or ("audio input" in err_l and ("not support" in err_l or "invalid_request" in err_l or "400" in err_l))
+                )
+            ):
+                global _TPVG_AUDIO_UNSUPPORTED
+                _TPVG_AUDIO_UNSUPPORTED = True
+                print(
+                    "[Omni Flash Notice] TPVG audio input is not allowlisted on this project/model; "
+                    "disabling TPVG mode and retrying without audio reference parts."
+                )
+                no_aud_prompt = build_omni_control_string(
+                    prompt=prompt,
+                    input_image_b64=input_image_b64,
+                    end_image_b64=end_image_b64,
+                    input_video_b64=input_video_b64,
+                    task=effective_task,
+                    reference_images_b64=ref_imgs,
+                    reference_audio_b64=None,
+                    voice_transcript=voice_transcript,
+                    aspect_ratio=aspect_ratio,
+                    resolution=resolution,
+                    duration=duration,
+                )
+                no_aud_payload = [{"type": "text", "text": no_aud_prompt}] + [
+                    p for p in payload[1:] if p.get("type") != "audio"
+                ]
+                return client.interactions.create(**{**kwargs_dict, "input": no_aud_payload})
+
             if task == "extend" and input_video_b64 and ("speech edit" in err_l or "unable to process speech" in err_l):
                 print(
                     "[Omni Flash Notice] Speech-edit guardrail triggered on <VIDEO_0> tail; "

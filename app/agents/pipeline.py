@@ -34,6 +34,7 @@ from app.tools.omni_client import (
     build_omni_control_string,
     upscale_omni_clip,
     validate_upscale_transition,
+    is_tpvg_audio_available,
 )
 from app.tools.stitcher import stitch_videos, stitch_videos_with_edl, _video_stream_duration
 from app.tools.tts_client import split_wav_reference_chunks, synthesize_tts_wav
@@ -1188,13 +1189,20 @@ async def run_pre_production_async(
             "\nCONTINUOUS EXTENSION RULE (video_extend mode): Design all scenes as one unbroken continuous single-take camera journey where each scene smoothly continues from the exact ending pose and space of the previous scene without hard location cuts."
             if state.mode == "video_extend" else ""
         )
+        tpvg_enabled = is_tpvg_audio_available()
         if state.mode == "auto":
+            tpvg_hint = (
+                " (or 'tpvg_tts' when on-camera spoken dialogue with lip-sync is needed)"
+                if tpvg_enabled
+                else ""
+            )
+            allowed_modes_str = "'reference', 'tpvg_tts', or 'video_extend'" if tpvg_enabled else "'reference' or 'video_extend'"
             hybrid_mode_ctx = (
                 "\nAUTO-DIRECTOR PER-SHOT MODE POLICY (STRICT):\n"
-                "- Use 'reference' (or 'tpvg_tts' when on-camera spoken dialogue with lip-sync is needed) for ALMOST ALL SHOTS so every shot locks directly onto its canonical #FFFFFF character/object identity anchors.\n"
+                f"- Use 'reference'{tpvg_hint} for ALMOST ALL SHOTS so every shot locks directly onto its canonical #FFFFFF character/object identity anchors.\n"
                 "- ONLY use 'video_extend' when a single unbroken continuous take MUST run longer than 15 seconds (requiring a follow-up clip extending the previous shot's final 5s motion).\n"
                 "- NEVER use 'i2v_chaining' during initial storyboard generation ('i2v_chaining' is reserved exclusively for post-generation shot editing when anchor frames from prev/next shots are known).\n"
-                "Set 'mode_override' ('reference', 'tpvg_tts', or 'video_extend') and a concise 'mode_rationale' for every scene."
+                f"Set 'mode_override' ({allowed_modes_str}) and a concise 'mode_rationale' for every scene."
             )
         elif state.mode == "hybrid":
             hybrid_mode_ctx = (
@@ -1257,10 +1265,12 @@ async def run_pre_production_async(
 
         try:
             mode_override_key_hint = (
-                ", 'mode_override' ('reference', 'tpvg_tts', or 'video_extend' ONLY for >15s continuous takes; NEVER 'i2v_chaining'), 'mode_rationale' (str)"
+                f", 'mode_override' ({allowed_modes_str} ONLY for >15s continuous takes; NEVER 'i2v_chaining'), 'mode_rationale' (str)"
                 if state.mode == "auto"
                 else (
-                    ", 'mode_override' ('reference', 'i2v_chaining', 'video_extend', or 'tpvg_tts'), 'mode_rationale' (str)"
+                    ", 'mode_override' ('reference', 'i2v_chaining', 'video_extend'"
+                    + (", or 'tpvg_tts'" if tpvg_enabled else "")
+                    + "), 'mode_rationale' (str)"
                     if state.mode == "hybrid" else ""
                 )
             )
@@ -1320,12 +1330,14 @@ async def run_pre_production_async(
                     if raw_override in ("reference", "i2v_chaining", "video_extend", "tpvg_tts")
                     else None
                 )
+                if not tpvg_enabled and valid_override == "tpvg_tts":
+                    valid_override = "reference"
                 if state.mode == "auto":
                     if valid_override == "i2v_chaining" or (valid_override == "video_extend" and idx == 0):
                         valid_override = None
                     if valid_override is None:
                         has_sp = bool(item.get("spoken_dialogue") or (idx == 0 and state.voice_transcript))
-                        valid_override = "tpvg_tts" if (has_sp and state.voice_transcript) else "reference"
+                        valid_override = "tpvg_tts" if (tpvg_enabled and has_sp and state.voice_transcript) else "reference"
                 elif state.mode == "hybrid" and valid_override is None:
                     valid_override = "reference" if idx == 0 else "video_extend"
                 try:
@@ -1544,9 +1556,12 @@ async def _execute_single_shot(
         else state.resolution
     )
 
-    # In tpvg_tts mode (or when Auto-Director picks tpvg_tts for this shot), synthesize Gemini 3.8 TTS WAV
-    shot_audio_refs_b64: Optional[List[str]] = state.reference_audio_b64 or None
-    use_tpvg_tts = state.mode == "tpvg_tts" or shot.mode_override == "tpvg_tts"
+    # In tpvg_tts mode (only when TPVG audio input is allowlisted/enabled), synthesize Gemini 3.8 TTS WAV
+    tpvg_ok = is_tpvg_audio_available()
+    if not tpvg_ok and shot.mode_override == "tpvg_tts":
+        shot.mode_override = "reference"
+    shot_audio_refs_b64: Optional[List[str]] = (state.reference_audio_b64 or None) if tpvg_ok else None
+    use_tpvg_tts = tpvg_ok and (state.mode == "tpvg_tts" or shot.mode_override == "tpvg_tts")
     if use_tpvg_tts and is_r2v_shot and shot.spoken_dialogue and shot.spoken_dialogue.strip():
         try:
             wav_bytes, tts_meta = await asyncio.to_thread(
