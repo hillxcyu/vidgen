@@ -334,3 +334,38 @@ def test_autosave_checkpoint_and_resume_ui_and_benchmark_parser(tmp_path):
     assert case["case_id"] == "S002"
     assert case["num_shots"] == 3
     assert case["asset_files"] == ["ref_1.jpg", "ref_2.jpg"]
+
+
+def test_edl_apply_recovers_missing_local_shot_from_gcs_by_run_id(tmp_path):
+    """When Cloud Run recycles ephemeral disk, /api/pipeline/edl/apply downloads showcase/{run_id}/shot_1.mp4 from GCS."""
+    from app.fast_api_app import app
+
+    gcs_src = _make_dummy_mp4(str(tmp_path / "gcs_blob_shot_1.mp4"), seconds=3.0)
+    with open(gcs_src, "rb") as fp:
+        blob_bytes = fp.read()
+
+    empty_output_dir = tmp_path / "empty_output"
+    empty_output_dir.mkdir()
+
+    mock_blob = MagicMock()
+    mock_blob.exists.return_value = True
+    mock_blob.download_as_bytes.return_value = blob_bytes
+    mock_bucket = MagicMock()
+    mock_bucket.blob.return_value = mock_blob
+    mock_sc = MagicMock()
+    mock_sc.bucket.return_value = mock_bucket
+
+    client = TestClient(app)
+    with patch("app.fast_api_app.OUTPUT_DIR", str(empty_output_dir)), \
+         patch("app.fast_api_app.get_storage_client", return_value=mock_sc):
+        resp = client.post(
+            "/api/pipeline/edl/apply",
+            json={
+                "run_id": "recycled_run_123",
+                "edl": [{"shot_index": 1, "order": 1, "trim_start_sec": 0.2, "trim_end_sec": 2.2, "transition_out": "none"}],
+                "shots": [{"shot_index": 1, "video_url": "/output/shot_1.mp4?v=old"}],
+            },
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "ok"
+    assert (empty_output_dir / "shot_1.mp4").exists()

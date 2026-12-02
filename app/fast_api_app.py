@@ -875,20 +875,6 @@ async def run_adk_pipeline_background(adk_session: Session):
                 "master_quality_report": pipeline_state.master_quality_report,
                 "director_review_report": pipeline_state.director_review_report,
             }
-            state_dict["status"] = "completed"
-            state_dict["result"] = result_summary
-
-            broadcast_log(
-                session_id,
-                {
-                    "step": 9,
-                    "agent": "OrchestratorAgent",
-                    "action": "COMPLETE_PIPELINE",
-                    "details": result_summary,
-                },
-                state_dict,
-            )
-
             saved_entry = await asyncio.to_thread(
                 save_run,
                 run_id=target_run_id,
@@ -910,9 +896,24 @@ async def run_adk_pipeline_background(adk_session: Session):
                 director_review_report=pipeline_state.director_review_report,
             )
             if saved_entry.get("stitched_video_url"):
+                result_summary["stitched_video"] = saved_entry["stitched_video_url"]
                 result_summary["stitched_video_url"] = saved_entry["stitched_video_url"]
                 result_summary["shots"] = saved_entry.get("shots") or shots_data
                 result_summary["asset_library"] = saved_entry.get("asset_library") or asset_lib_serialized
+
+            state_dict["status"] = "completed"
+            state_dict["result"] = result_summary
+
+            broadcast_log(
+                session_id,
+                {
+                    "step": 9,
+                    "agent": "OrchestratorAgent",
+                    "action": "COMPLETE_PIPELINE",
+                    "details": result_summary,
+                },
+                state_dict,
+            )
         elif state_dict.get("status") == "stopped":
             _schedule_autosave("interrupted")
 
@@ -1311,34 +1312,98 @@ async def preprocess_references_endpoint(req: ReferencePreprocessRequest):
     }
 
 
-def _resolve_local_media_path(raw_url_or_path: Optional[str], fallback_filename: str) -> Optional[str]:
-    """Resolves a `/output/...`, `/api/gcs/...`, or local filesystem path into a local file in OUTPUT_DIR."""
+def _download_gcs_blob_to_local(bucket_name: str, blob_path: str, local_target: str) -> Optional[str]:
+    """Downloads a GCS blob to `local_target` if it exists; returns local path or None."""
+    try:
+        sc = get_storage_client()
+        if not sc:
+            return None
+        blob = sc.bucket(bucket_name).blob(blob_path.lstrip("/"))
+        if not blob.exists():
+            return None
+        os.makedirs(os.path.dirname(os.path.abspath(local_target)), exist_ok=True)
+        data = blob.download_as_bytes()
+        if not data:
+            return None
+        with open(local_target, "wb") as fp:
+            fp.write(data)
+        return local_target
+    except Exception:
+        return None
+
+
+def _resolve_local_media_path(
+    raw_url_or_path: Optional[str],
+    fallback_filename: str,
+    run_id: Optional[str] = None,
+) -> Optional[str]:
+    """Resolves a local path, `/output/...`, `/api/gcs/...`, `https://storage.googleapis.com/...`,
+    or GCS `showcase/{run_id}/{fallback_filename}` into a local file in OUTPUT_DIR."""
+    from app.tools.gcs_storage import get_default_bucket_name
+
+    local_target = os.path.join(OUTPUT_DIR, fallback_filename)
     if raw_url_or_path:
         clean = str(raw_url_or_path).split("?", 1)[0].strip()
-        if os.path.isabs(clean) and os.path.exists(clean):
+        if os.path.isabs(clean) and os.path.exists(clean) and os.path.getsize(clean) > 0:
             return clean
         if clean.startswith("/output/"):
             cand = os.path.join(OUTPUT_DIR, os.path.basename(clean))
-            if os.path.exists(cand):
+            if os.path.exists(cand) and os.path.getsize(cand) > 0:
                 return cand
         if clean.startswith("/api/gcs/"):
             rest = clean[len("/api/gcs/"):]
             if "/" in rest:
-                bucket_name, blob_path = rest.split("/", 1)
-                local_target = os.path.join(OUTPUT_DIR, fallback_filename)
-                try:
-                    sc = get_storage_client()
-                    if sc:
-                        data = sc.bucket(bucket_name).blob(blob_path).download_as_bytes()
-                        with open(local_target, "wb") as fp:
-                            fp.write(data)
-                        return local_target
-                except Exception:
-                    pass
-    cand_default = os.path.join(OUTPUT_DIR, fallback_filename)
-    if os.path.exists(cand_default):
-        return cand_default
+                b_name, b_path = rest.split("/", 1)
+                dl = _download_gcs_blob_to_local(b_name, b_path, local_target)
+                if dl:
+                    return dl
+        if clean.startswith("https://storage.googleapis.com/"):
+            rest = clean[len("https://storage.googleapis.com/"):]
+            if "/" in rest:
+                b_name, b_path = rest.split("/", 1)
+                dl = _download_gcs_blob_to_local(b_name, b_path, local_target)
+                if dl:
+                    return dl
+        if clean.startswith("gs://"):
+            rest = clean[len("gs://"):]
+            if "/" in rest:
+                b_name, b_path = rest.split("/", 1)
+                dl = _download_gcs_blob_to_local(b_name, b_path, local_target)
+                if dl:
+                    return dl
+
+    if os.path.exists(local_target) and os.path.getsize(local_target) > 0:
+        return local_target
+
+    # Cloud Run ephemeral disk recovery: fetch persisted file from GCS under showcase/{run_id}/
+    if run_id:
+        bucket_name = get_default_bucket_name()
+        dl = _download_gcs_blob_to_local(bucket_name, f"showcase/{run_id}/{fallback_filename}", local_target)
+        if dl:
+            return dl
+        if raw_url_or_path:
+            base_fn = os.path.basename(str(raw_url_or_path).split("?", 1)[0].strip())
+            if base_fn and base_fn != fallback_filename:
+                dl2 = _download_gcs_blob_to_local(bucket_name, f"showcase/{run_id}/{base_fn}", local_target)
+                if dl2:
+                    return dl2
     return None
+
+
+def _persist_stitched_output_url(local_path: str, filename: str, run_id: Optional[str], ts_bust: int) -> str:
+    """Uploads a newly stitched master MP4 to GCS when `run_id` is available, returning a durable URL."""
+    if run_id and os.path.exists(local_path):
+        try:
+            from app.tools.gcs_storage import ensure_gcs_bucket, gcs_proxy_url, get_default_bucket_name, upload_file_to_gcs
+            sc = get_storage_client()
+            bucket_name = get_default_bucket_name()
+            bucket = ensure_gcs_bucket(sc, bucket_name) if sc else None
+            blob_path = f"showcase/{run_id}/{filename}"
+            if bucket and upload_file_to_gcs(bucket, local_path, blob_path):
+                return f"{gcs_proxy_url(bucket.name, blob_path)}?v={ts_bust}"
+        except Exception:
+            pass
+    return f"/output/{filename}?v={ts_bust}"
 
 
 def _build_state_from_request(
@@ -1348,13 +1413,14 @@ def _build_state_from_request(
     aspect_ratio: str = "16:9",
     resolution: str = "720p",
     duration: int = 10,
+    run_id: Optional[str] = None,
 ) -> PipelineState:
-    """Reconstructs a lightweight PipelineState from UI shot/EDL payloads."""
+    """Reconstructs a lightweight PipelineState from UI shot/EDL payloads, recovering clips from GCS if needed."""
     video_shots: List[VideoShot] = []
     for idx, sh in enumerate(shots_raw or [], start=1):
         s_idx = int(sh.get("shot_index", idx))
-        raw_v = sh.get("video_url") or sh.get("video_path")
-        local_p = _resolve_local_media_path(raw_v, f"shot_{s_idx}.mp4")
+        raw_v = sh.get("video_url") or sh.get("gcs_video_url") or sh.get("video_path")
+        local_p = _resolve_local_media_path(raw_v, f"shot_{s_idx}.mp4", run_id=run_id)
         raw_dur = _video_stream_duration(local_p) if local_p else float(sh.get("raw_duration_sec") or duration or 10)
         video_shots.append(
             VideoShot(
@@ -1400,10 +1466,12 @@ def _build_state_from_request(
 @app.post("/api/pipeline/editor/auto")
 async def editor_auto_cut_endpoint(req: EditorAutoRequest):
     """Runs EditorAgent AVU on rendered clips, builds an EDL (trim/swap/transitions), and stitches master."""
+    active_run_id = req.run_id or req.session_id
     state = _build_state_from_request(
         original_intent=req.original_intent or "",
         shots_raw=req.shots,
         duration=req.duration or 10,
+        run_id=active_run_id,
     )
     if not state.shots:
         raise HTTPException(status_code=400, detail="No rendered shots provided for EditorAgent.")
@@ -1429,7 +1497,7 @@ async def editor_auto_cut_endpoint(req: EditorAutoRequest):
             out_path,
         )
         final_dur = _video_stream_duration(out_path)
-        stitched_url = f"/output/{out_fn}?v={ts_bust}"
+        stitched_url = await asyncio.to_thread(_persist_stitched_output_url, out_path, out_fn, active_run_id, ts_bust)
 
     return {
         "status": "ok",
@@ -1446,10 +1514,12 @@ async def apply_edl_endpoint(req: EDLApplyRequest):
     if not req.edl:
         raise HTTPException(status_code=400, detail="EDL list cannot be empty.")
 
+    active_run_id = req.run_id or req.session_id
     state = _build_state_from_request(
         original_intent="",
         shots_raw=req.shots,
         edl_raw=req.edl,
+        run_id=active_run_id,
     )
     clip_map: Dict[int, str] = {}
     for s in state.shots:
@@ -1458,23 +1528,24 @@ async def apply_edl_endpoint(req: EDLApplyRequest):
     for e in req.edl:
         s_idx = int(e["shot_index"])
         if s_idx not in clip_map:
-            p = _resolve_local_media_path(e.get("video_url") or e.get("video_path"), f"shot_{s_idx}.mp4")
+            p = _resolve_local_media_path(e.get("video_url") or e.get("video_path"), f"shot_{s_idx}.mp4", run_id=active_run_id)
             if p:
                 clip_map[s_idx] = p
 
     if not clip_map:
-        raise HTTPException(status_code=404, detail="No local shot video files found to stitch.")
+        raise HTTPException(status_code=404, detail="No shot video files found locally or in GCS to stitch.")
 
     ts_bust = int(asyncio.get_event_loop().time() * 1000)
     out_fn = f"output_stitched_edl_{ts_bust}.mp4"
     out_path = os.path.join(OUTPUT_DIR, out_fn)
     await asyncio.to_thread(stitch_videos_with_edl, clip_map, req.edl, out_path)
     final_dur = _video_stream_duration(out_path)
+    stitched_url = await asyncio.to_thread(_persist_stitched_output_url, out_path, out_fn, active_run_id, ts_bust)
 
     return {
         "status": "ok",
         "edl": req.edl,
-        "stitched_video": f"/output/{out_fn}?v={ts_bust}",
+        "stitched_video": stitched_url,
         "final_duration": f"{final_dur:.1f}s" if final_dur > 0.5 else None,
     }
 
@@ -1482,12 +1553,14 @@ async def apply_edl_endpoint(req: EDLApplyRequest):
 @app.post("/api/pipeline/director/review")
 async def director_final_review_endpoint(req: DirectorReviewRequest):
     """DirectorAgent watches the stitched master video and returns cut/remake/extend suggestions."""
+    active_run_id = req.run_id or req.session_id
     state = _build_state_from_request(
         original_intent=req.original_intent or "",
         shots_raw=req.shots,
         edl_raw=req.edl,
+        run_id=active_run_id,
     )
-    master_path = _resolve_local_media_path(req.stitched_video, "output_stitched_30s.mp4")
+    master_path = _resolve_local_media_path(req.stitched_video, "output_stitched_30s.mp4", run_id=active_run_id)
     if not master_path:
         # Try finding latest output_stitched_*.mp4 in OUTPUT_DIR
         candidates = sorted(
@@ -1502,7 +1575,7 @@ async def director_final_review_endpoint(req: DirectorReviewRequest):
         master_path = candidates[0] if candidates else None
 
     if not master_path:
-        raise HTTPException(status_code=404, detail="Stitched master video not found for Director review.")
+        raise HTTPException(status_code=404, detail="Stitched master video not found locally or in GCS for Director review.")
 
     report = await run_director_final_review_async(state=state, stitched_video_path=master_path)
     return {
@@ -1514,16 +1587,17 @@ async def director_final_review_endpoint(req: DirectorReviewRequest):
 @app.post("/api/pipeline/shot/extend")
 async def extend_shot_endpoint(req: ShotExtendRequest):
     """Extends a single rendered shot via Omni `video_extend`, updates EDL, and re-stitches master."""
+    active_run_id = req.run_id or req.session_id
     state = _build_state_from_request(
         original_intent=req.original_intent or "",
         shots_raw=req.shots,
         edl_raw=req.edl,
         aspect_ratio=req.aspect_ratio or "16:9",
         resolution=req.resolution or "720p",
+        run_id=active_run_id,
     )
     if not state.shots:
-        # Fallback: construct single shot entry from OUTPUT_DIR
-        local_p = _resolve_local_media_path(None, f"shot_{req.shot_index}.mp4")
+        local_p = _resolve_local_media_path(None, f"shot_{req.shot_index}.mp4", run_id=active_run_id)
         if not local_p:
             raise HTTPException(status_code=404, detail=f"Shot #{req.shot_index} not found.")
         state.shots = [VideoShot(shot_index=req.shot_index, prompt=req.goal or f"Shot {req.shot_index}", video_path=local_p)]
@@ -1539,14 +1613,21 @@ async def extend_shot_endpoint(req: ShotExtendRequest):
     stitched_fn = os.path.basename(updated_state.stitched_video_path) if updated_state.stitched_video_path else None
     final_dur = _video_stream_duration(updated_state.stitched_video_path) if updated_state.stitched_video_path else 0.0
     target_shot = next((s for s in updated_state.shots if s.shot_index == req.shot_index), None)
+    stitched_url = (
+        await asyncio.to_thread(_persist_stitched_output_url, updated_state.stitched_video_path, stitched_fn, active_run_id, ts_bust)
+        if (updated_state.stitched_video_path and stitched_fn)
+        else None
+    )
+    shot_local = os.path.join(OUTPUT_DIR, f"shot_{req.shot_index}.mp4")
+    shot_url = await asyncio.to_thread(_persist_stitched_output_url, shot_local, f"shot_{req.shot_index}.mp4", active_run_id, ts_bust)
 
     return {
         "status": "ok",
         "shot_index": req.shot_index,
         "new_duration_sec": target_shot.raw_duration_sec if target_shot else None,
-        "shot_video": f"/output/shot_{req.shot_index}.mp4?v={ts_bust}",
+        "shot_video": shot_url,
         "edl": [it.model_dump() for it in updated_state.edl],
-        "stitched_video": f"/output/{stitched_fn}?v={ts_bust}" if stitched_fn else None,
+        "stitched_video": stitched_url,
         "final_duration": f"{final_dur:.1f}s" if final_dur > 0.5 else None,
     }
 
