@@ -240,9 +240,9 @@ def test_generate_omni_clip_extend_shot2_omits_ref_images_and_sets_extend_task()
 
     clip_bytes = generate_omni_clip(
         prompt="Continue walking forward smoothly inside the boutique cafe",
-        input_video_b64="shot1_tail_5s_b64",
+        input_video_b64="c2hvdDFfdGFpbF81c19iNjQ=",
         task="extend",
-        reference_images_b64=["studio_white_anchor_b64"],
+        reference_images_b64=["c3R1ZGlvX3doaXRlX2FuY2hvcl9iNjQ="],
         model_override="gemini-omni-flash-preview",
         aspect_ratio="16:9",
         resolution="720p",
@@ -279,12 +279,46 @@ def test_app_tts_client_and_tpvg_audio_attachment():
     out = generate_omni_clip(
         prompt="walks in loft",
         task="reference_to_video",
-        reference_images_b64=["img_b64"],
-        reference_audio_b64=["aud_b64_1", "aud_b64_2"],
+        reference_images_b64=["aW1nX2I2NA=="],
+        reference_audio_b64=["YXVkX2I2NF8x", "YXVkX2I2NF8y"],
         client=omni_client,
     )
     assert out == b"tpvg_r2v_bytes"
     sent_types = [p["type"] for p in omni_client.interactions.create.call_args.kwargs["input"]]
     assert sent_types == ["text", "image", "audio", "audio"]
+
+
+def test_generate_omni_clip_sanitizes_data_uri_and_rejects_corrupt_or_urls():
+    import base64
+
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF"
+    jpeg_b64 = base64.b64encode(fake_jpeg).decode("ascii")
+    # Wrap with data URI prefix + embedded newlines (as produced by FileReader / frontend)
+    data_uri_jpeg = f"data:image/jpeg;base64,{jpeg_b64[:8]}\n{jpeg_b64[8:]} "
+    wav_b64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVE").decode("ascii")
+    data_uri_wav = f"data:audio/wav;base64,{wav_b64}"
+
+    omni_client = MagicMock()
+    omni_client.interactions.create.return_value = MagicMock(output=b"clean_r2v_bytes")
+
+    out = generate_omni_clip(
+        prompt="product showcase",
+        task="reference_to_video",
+        reference_images_b64=[
+            data_uri_jpeg,
+            "https://example.com/not_base64.png",
+            "/api/gcs/showcase/run1/asset.png",
+            "corrupt!!!not_b64",
+        ],
+        reference_audio_b64=[data_uri_wav],
+        client=omni_client,
+    )
+    assert out == b"clean_r2v_bytes"
+    sent_parts = omni_client.interactions.create.call_args.kwargs["input"]
+    assert [p["type"] for p in sent_parts] == ["text", "image", "audio"]
+    assert sent_parts[1]["data"] == jpeg_b64
+    assert sent_parts[1]["mime_type"] == "image/jpeg"
+    assert sent_parts[2]["data"] == wav_b64
+    assert sent_parts[2]["mime_type"] == "audio/wav"
 
 

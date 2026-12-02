@@ -1,12 +1,63 @@
 import base64
 import os
+import re
 import subprocess
 import tempfile
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 from google import genai
 from app.config import get_genai_client, Config
+
+
+def _sanitize_b64_media(raw: Optional[str], default_mime: str) -> Optional[Tuple[str, str]]:
+    """Strips data-URI prefixes & whitespace and returns canonical `(clean_b64, mime_type)` for Omni API.
+
+    Rejects URLs/paths (`http://`, `https://`, `gs://`, `/output/`, `/api/gcs/`) and corrupt
+    non-base64 payloads so Omni's Interactions API never receives invalid base64 strings.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low.startswith(("http://", "https://", "gs://", "file://", "/output/", "/api/")):
+        return None
+    mime = default_mime
+    m = re.match(r"^data:([a-zA-Z0-9/+.-]+)(?:;[^,]*)?;base64,(.*)$", s, re.DOTALL)
+    if m:
+        mime = m.group(1).strip() or default_mime
+        s = m.group(2)
+    elif "," in s[:100] and low.startswith("data:"):
+        s = s.split(",", 1)[1]
+    # Remove any whitespace/newlines and normalize padding
+    s = re.sub(r"\s+", "", s)
+    if not s:
+        return None
+    pad = len(s) % 4
+    if pad == 1:
+        return None
+    if pad:
+        s += "=" * (4 - pad)
+    decoded: Optional[bytes] = None
+    try:
+        decoded = base64.b64decode(s, validate=True)
+    except Exception:
+        try:
+            decoded = base64.urlsafe_b64decode(s)
+        except Exception:
+            return None
+    if not decoded:
+        return None
+    # Detect real image/audio mime from magic bytes if still generic
+    if mime == "image/png" and decoded.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif mime == "image/png" and decoded[:4] == b"RIFF" and decoded[8:12] == b"WEBP":
+        mime = "image/webp"
+    elif mime == "audio/wav" and (decoded[:3] == b"ID3" or decoded[:2] == b"\xff\xfb"):
+        mime = "audio/mpeg"
+    return base64.b64encode(decoded).decode("ascii"), mime
 
 
 def build_omni_control_string(
@@ -215,44 +266,33 @@ def generate_omni_clip(
 
     # Mode B: Image-to-Video Chaining & Dual-Anchor (First & Last Frame)
     if input_image_b64:
-        payload.append({
-            "type": "image",
-            "data": input_image_b64,
-            "mime_type": "image/png"
-        })
+        clean_in = _sanitize_b64_media(input_image_b64, "image/png")
+        if clean_in:
+            payload.append({"type": "image", "data": clean_in[0], "mime_type": clean_in[1]})
     if end_image_b64:
-        payload.append({
-            "type": "image",
-            "data": end_image_b64,
-            "mime_type": "image/png"
-        })
+        clean_end = _sanitize_b64_media(end_image_b64, "image/png")
+        if clean_end:
+            payload.append({"type": "image", "data": clean_end[0], "mime_type": clean_end[1]})
 
     # Mode C: Video-to-Video Extension (<VIDEO_0>video_0.mp4)
     if input_video_b64:
-        payload.append({
-            "type": "video",
-            "data": input_video_b64,
-            "mime_type": "video/mp4"
-        })
+        clean_vid = _sanitize_b64_media(input_video_b64, "video/mp4")
+        if clean_vid:
+            payload.append({"type": "video", "data": clean_vid[0], "mime_type": clean_vid[1]})
 
     # Mode A: Shared Image Reference Mode
     if ref_imgs:
         for img_b64 in ref_imgs[:10]:
-            payload.append({
-                "type": "image",
-                "data": img_b64,
-                "mime_type": "image/png"
-            })
+            clean_ref = _sanitize_b64_media(img_b64, "image/png")
+            if clean_ref:
+                payload.append({"type": "image", "data": clean_ref[0], "mime_type": clean_ref[1]})
 
     # TPVG Audio References (allowed strictly on reference_to_video or untasked TASK_UNSPECIFIED)
     if ref_auds and effective_task in ("reference_to_video", None):
         for aud_b64 in ref_auds[:5]:
-            if aud_b64:
-                payload.append({
-                    "type": "audio",
-                    "data": aud_b64,
-                    "mime_type": "audio/wav"
-                })
+            clean_aud = _sanitize_b64_media(aud_b64, "audio/wav")
+            if clean_aud:
+                payload.append({"type": "audio", "data": clean_aud[0], "mime_type": clean_aud[1]})
 
     target_model = model_override or (
         config.VIDEO_EXTEND_MODEL if effective_task == "extend" else config.VIDEO_GEN_MODEL
