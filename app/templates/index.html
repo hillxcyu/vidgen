@@ -157,14 +157,23 @@
                 <option value="Charon">Voice: Charon</option>
               </select>
             </div>
-            <textarea id="voiceTranscriptInput" rows="2" class="w-full rounded-lg bg-[var(--card)] border border-[var(--card-border)] p-2 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Optional spoken script (auto-split cleanly across shots)..."></textarea>
-            <div class="flex items-center justify-between text-xs">
+            <textarea id="voiceTranscriptInput" rows="2" class="w-full rounded-lg bg-[var(--card)] border border-[var(--card-border)] p-2 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Optional spoken script / voiceover narration..."></textarea>
+            <div class="flex items-center justify-between gap-2 text-xs flex-wrap">
+              <label class="flex items-center gap-1.5 cursor-pointer">
+                <input id="enableTtsSoundtrackCheckbox" type="checkbox" class="accent-[var(--primary)]" />
+                <span class="text-[var(--primary)] font-medium">Gemini 3.8 TTS Track</span>
+              </label>
+              <label class="flex items-center gap-1.5 cursor-pointer">
+                <input id="enableLyriaMusicCheckbox" type="checkbox" class="accent-[var(--primary)]" />
+                <span class="text-[var(--success)] font-medium">Lyria Music</span>
+              </label>
               <label class="text-[var(--muted)] hover:text-[var(--fg)] cursor-pointer underline">
-                Upload custom .WAV ref
+                .WAV ref
                 <input id="audioRefUploadInput" type="file" accept="audio/*" class="hidden" onchange="handleAudioRefUpload(event)" />
               </label>
-              <span id="audioRefStatus" class="text-[var(--success)] font-mono"></span>
             </div>
+            <input id="musicPromptInput" type="text" class="w-full rounded-lg bg-[var(--card)] border border-[var(--card-border)] px-2 py-1 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Optional Lyria BGM style (e.g. warm cinematic piano & strings, no vocals)" />
+            <span id="audioRefStatus" class="text-[var(--success)] font-mono text-[11px]"></span>
           </div>
         </div>
 
@@ -419,9 +428,11 @@
           <div class="col-span-2 text-center text-[var(--muted)] py-2">No reference anchors yet.</div>
         </div>
 
-        <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--card-border)] space-y-2">
-          <div class="font-semibold">Voice Casting (Gemini 3.8 TTS)</div>
-          <div class="text-[var(--muted)]">Active voice: <strong id="rightVoiceBadge" class="text-[var(--fg)]">Kore</strong></div>
+        <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--card-border)] space-y-2.5">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">Voiceover (Gemini 3.8 TTS)</span>
+            <strong id="rightVoiceBadge" class="font-mono text-[var(--primary)]">Kore</strong>
+          </div>
           <div class="flex gap-1.5">
             <select onchange="syncVoiceSelect(this.value)" id="rightVoiceSelect" class="flex-1 rounded bg-[var(--bg)] border border-[var(--card-border)] px-2 py-1">
               <option value="Kore" selected>Kore</option>
@@ -435,7 +446,33 @@
               <input type="file" accept="audio/*" class="hidden" onchange="handleAudioRefUpload(event)" />
             </label>
           </div>
+          <textarea id="studioTtsText" rows="2" class="w-full rounded bg-[var(--bg)] border border-[var(--card-border)] p-2 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Narration script for Gemini 3.8 TTS soundtrack..."></textarea>
+          <button id="btnGenTts" type="button" onclick="generateStudioTts()" class="w-full py-1.5 rounded-md border border-[var(--primary)] text-[var(--primary)] hover:bg-[var(--primary)] hover:text-white font-semibold cursor-pointer transition">
+            Generate Voiceover (gemini-3.8-tts)
+          </button>
+          <audio id="ttsAudioPlayer" controls class="hidden w-full h-8"></audio>
           <div id="rightAudioRefBadge" class="text-[var(--success)] font-mono"></div>
+        </div>
+
+        <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--card-border)] space-y-2.5">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">Background Music (Lyria)</span>
+            <span class="font-mono text-[10px] text-[var(--success)]">lyria-002</span>
+          </div>
+          <textarea id="studioLyriaPrompt" rows="2" class="w-full rounded bg-[var(--bg)] border border-[var(--card-border)] p-2 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Instrumental BGM prompt (e.g. warm luxury ambient piano, soft cello, 90bpm, no vocals)..."></textarea>
+          <button id="btnGenLyria" type="button" onclick="generateStudioLyria()" class="w-full py-1.5 rounded-md border border-[var(--success)] text-[var(--success)] hover:bg-[var(--success)] hover:text-black font-semibold cursor-pointer transition">
+            Generate Music (Lyria)
+          </button>
+          <audio id="lyriaAudioPlayer" controls class="hidden w-full h-8"></audio>
+          <div class="pt-1 border-t border-[var(--card-border)] space-y-2">
+            <label class="flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--muted)]">
+              <input id="duckMusicCheckbox" type="checkbox" checked class="accent-[var(--primary)]" />
+              <span>Auto-duck music under voiceover</span>
+            </label>
+            <button id="btnMixSoundtrack" type="button" onclick="mixStudioSoundtrack()" class="w-full py-1.5 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] font-semibold hover:opacity-90 cursor-pointer">
+              Mix Audio into Master (0s Video Gen)
+            </button>
+          </div>
         </div>
       </div>
 
@@ -520,6 +557,8 @@
       editingShotIndex: null,
       savedRuns: [],
       benchmarkCases: [],
+      voiceoverAudioUrl: null,
+      musicAudioUrl: null,
     };
 
     function escapeHtml(str) {
@@ -779,6 +818,12 @@
       const voiceTranscript = document.getElementById("voiceTranscriptInput").value.trim() || null;
       const ttsVoice = document.getElementById("ttsVoiceSelect").value;
       const autoPrep = document.getElementById("autoPreprocessRefsCheckbox").checked;
+      const enableTtsSoundtrack = document.getElementById("enableTtsSoundtrackCheckbox")?.checked || false;
+      const enableLyriaMusic = document.getElementById("enableLyriaMusicCheckbox")?.checked || false;
+      const musicPrompt = document.getElementById("musicPromptInput")?.value.trim() || null;
+
+      if (voiceTranscript) document.getElementById("studioTtsText").value = voiceTranscript;
+      if (musicPrompt) document.getElementById("studioLyriaPrompt").value = musicPrompt;
 
       studio.originalIntent = prompt;
       studio.shots = [];
@@ -812,6 +857,9 @@
             max_attempts: maxAttempts,
             voice_transcript: voiceTranscript,
             tts_voice: ttsVoice,
+            enable_tts_soundtrack: enableTtsSoundtrack,
+            enable_lyria_music: enableLyriaMusic,
+            music_prompt: musicPrompt,
             reference_assets_b64: studio.refImagesB64,
             reference_audio_b64: studio.audioRefB64,
             auto_preprocess_refs: autoPrep,
@@ -968,6 +1016,18 @@
         if (Array.isArray(d.edl)) studio.edl = d.edl;
         setMasterPlaceholder("EditorAgent Cutting EDL...", d.summary || "Trimming artifacts & aligning seams.");
         renderStudio();
+      } else if (action === "MIX_SOUNDTRACK") {
+        if (d.voiceover_url) {
+          studio.voiceoverAudioUrl = d.voiceover_url;
+          const p = document.getElementById("ttsAudioPlayer");
+          if (p) { p.src = d.voiceover_url; p.classList.remove("hidden"); }
+        }
+        if (d.music_url) {
+          studio.musicAudioUrl = d.music_url;
+          const p = document.getElementById("lyriaAudioPlayer");
+          if (p) { p.src = d.music_url; p.classList.remove("hidden"); }
+        }
+        showToast("Mixed Gemini 3.8 TTS / Lyria soundtrack into master!");
       } else if (action === "DIRECTOR_FINAL_REVIEW") {
         setStageProgress(5);
         studio.directorReview = d;
@@ -1823,6 +1883,94 @@
       } catch (err) {
         alert(`Failed to load preset ${caseId}: ${err.message}`);
         if (btnEl) { btnEl.disabled = false; btnEl.textContent = "Load ↑"; }
+      }
+    }
+
+    // ======================== GEMINI 3.8 TTS & LYRIA AUDIO STUDIO ========================
+    async function generateStudioTts() {
+      const text = (document.getElementById("studioTtsText")?.value || document.getElementById("voiceTranscriptInput")?.value || "").trim();
+      if (!text) { showToast("Enter a narration script first.", true); return; }
+      const btn = document.getElementById("btnGenTts");
+      if (btn) { btn.disabled = true; btn.textContent = "Synthesizing Gemini 3.8 TTS…"; }
+      showToast("Synthesizing voiceover track with gemini-3.8-tts...");
+      try {
+        const res = await fetch("/api/audio/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text,
+            voice_name: document.getElementById("rightVoiceSelect")?.value || "Kore",
+            model_name: "gemini-3.8-flash-tts",
+            run_id: studio.runId,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "TTS generation failed");
+        studio.voiceoverAudioUrl = data.audio_url;
+        const player = document.getElementById("ttsAudioPlayer");
+        if (player) { player.src = data.audio_url; player.classList.remove("hidden"); }
+        showToast(`Voiceover ready (${data.meta?.duration_sec || ""}s) via gemini-3.8-tts!`);
+      } catch (err) {
+        showToast(`TTS error: ${err.message}`, true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "Generate Voiceover (gemini-3.8-tts)"; }
+      }
+    }
+
+    async function generateStudioLyria() {
+      const prompt = (document.getElementById("studioLyriaPrompt")?.value || document.getElementById("musicPromptInput")?.value || "").trim()
+        || `Cinematic instrumental background score for: ${studio.originalIntent || "luxury commercial"}. Clean modern production, no vocals.`;
+      const btn = document.getElementById("btnGenLyria");
+      if (btn) { btn.disabled = true; btn.textContent = "Composing with Lyria…"; }
+      showToast("Generating instrumental music track with Lyria (lyria-002)...");
+      try {
+        const res = await fetch("/api/audio/lyria", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt, run_id: studio.runId }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Lyria generation failed");
+        studio.musicAudioUrl = data.audio_url;
+        const player = document.getElementById("lyriaAudioPlayer");
+        if (player) { player.src = data.audio_url; player.classList.remove("hidden"); }
+        showToast(`Lyria music ready (${data.meta?.duration_sec || "32.8"}s)!`);
+      } catch (err) {
+        showToast(`Lyria error: ${err.message}`, true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "Generate Music (Lyria)"; }
+      }
+    }
+
+    async function mixStudioSoundtrack() {
+      if (!studio.voiceoverAudioUrl && !studio.musicAudioUrl) {
+        showToast("Generate a Gemini 3.8 TTS voiceover or Lyria music track first.", true);
+        return;
+      }
+      const btn = document.getElementById("btnMixSoundtrack");
+      if (btn) { btn.disabled = true; btn.textContent = "Mixing Audio into Master…"; }
+      showToast("Mixing soundtrack into master video via FFMPEG (0s video regen)...");
+      try {
+        const res = await fetch("/api/audio/mix", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            run_id: studio.runId,
+            session_id: studio.sessionId,
+            stitched_video: studio.stitchedVideoUrl,
+            voiceover_audio_url: studio.voiceoverAudioUrl,
+            music_audio_url: studio.musicAudioUrl,
+            duck_music_under_vo: document.getElementById("duckMusicCheckbox")?.checked ?? true,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Audio mix failed");
+        if (data.stitched_video) setMasterVideo(data.stitched_video);
+        showToast("Mastered soundtrack mixed into Program Monitor!");
+      } catch (err) {
+        showToast(`Mix error: ${err.message}`, true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "Mix Audio into Master (0s Video Gen)"; }
       }
     }
 

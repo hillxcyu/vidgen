@@ -94,6 +94,11 @@ class PipelineState(BaseModel):
     tts_model: str = "gemini-3.8-flash-tts"
     tts_voice: str = "Kore"
     tts_style: str = ""
+    enable_tts_soundtrack: bool = False
+    enable_lyria_music: bool = False
+    music_prompt: Optional[str] = None
+    voiceover_wav_path: Optional[str] = None
+    music_wav_path: Optional[str] = None
     reference_assets_b64: List[str] = Field(default_factory=list)
     reference_audio_b64: List[str] = Field(default_factory=list)
     auto_preprocess_refs: bool = True

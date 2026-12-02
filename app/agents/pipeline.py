@@ -2223,6 +2223,87 @@ async def run_production_loop_async(
                 "state": state.model_dump(),
             })
 
+        # 4c. Optional Gemini 3.8 TTS Voiceover + Lyria Background Music Mastering
+        if state.stitched_video_path and (state.enable_tts_soundtrack or state.enable_lyria_music):
+            from app.tools.audio_studio import (
+                generate_lyria_music_wav,
+                mix_soundtrack_into_video,
+                synthesize_voiceover_soundtrack,
+            )
+
+            vo_path: Optional[str] = None
+            bgm_path: Optional[str] = None
+            vo_meta: Dict[str, Any] = {}
+            bgm_meta: Dict[str, Any] = {}
+
+            if state.enable_tts_soundtrack:
+                vo_script = (state.voice_transcript or "").strip() or " ".join(
+                    (s.spoken_dialogue or "").strip() for s in state.shots if s.spoken_dialogue
+                ).strip()
+                if vo_script:
+                    try:
+                        vo_bytes, vo_meta = await asyncio.to_thread(
+                            synthesize_voiceover_soundtrack,
+                            text=vo_script,
+                            voice_name=state.tts_voice,
+                            style=state.tts_style,
+                            model_name=state.tts_model,
+                            client=rater_client,
+                        )
+                        vo_path = os.path.join(output_dir, "voiceover_soundtrack.wav")
+                        with open(vo_path, "wb") as vfp:
+                            vfp.write(vo_bytes)
+                        state.voiceover_wav_path = vo_path
+                    except Exception as vo_err:
+                        print(f"[AudioStudio Notice] Gemini 3.8 TTS soundtrack skipped: {vo_err}")
+
+            if state.enable_lyria_music:
+                m_prompt = (state.music_prompt or "").strip() or (
+                    f"Cinematic instrumental background score matching this commercial mood: {state.original_intent}. "
+                    "Clean modern production, warm acoustic and subtle synth textures, no vocals."
+                )
+                try:
+                    bgm_bytes, bgm_meta = await asyncio.to_thread(
+                        generate_lyria_music_wav,
+                        prompt=m_prompt,
+                    )
+                    bgm_path = os.path.join(output_dir, "lyria_music.wav")
+                    with open(bgm_path, "wb") as mfp:
+                        mfp.write(bgm_bytes)
+                    state.music_wav_path = bgm_path
+                except Exception as bgm_err:
+                    print(f"[AudioStudio Notice] Lyria music generation skipped: {bgm_err}")
+
+            if vo_path or bgm_path:
+                mastered_fn = f"output_stitched_mastered_{int(round(stitched_dur or (len(valid_clips) * 10)))}s.mp4"
+                mastered_path = os.path.join(output_dir, mastered_fn)
+                try:
+                    state.stitched_video_path = await asyncio.to_thread(
+                        mix_soundtrack_into_video,
+                        state.stitched_video_path,
+                        mastered_path,
+                        vo_path,
+                        bgm_path,
+                    )
+                    mix_details = {
+                        "output_path": f"/output/{mastered_fn}",
+                        "voiceover_url": "/output/voiceover_soundtrack.wav" if vo_path else None,
+                        "music_url": "/output/lyria_music.wav" if bgm_path else None,
+                        "voiceover_meta": vo_meta,
+                        "music_meta": bgm_meta,
+                    }
+                    state.log_event(agent="AudioStudioAgent", action="MIX_SOUNDTRACK", details=mix_details)
+                    if event_callback:
+                        event_callback({
+                            "stage": "completion",
+                            "agent": "AudioStudioAgent",
+                            "action": "MIX_SOUNDTRACK",
+                            "details": mix_details,
+                            "state": state.model_dump(),
+                        })
+                except Exception as mix_err:
+                    print(f"[AudioStudio Notice] FFMPEG soundtrack mix skipped: {mix_err}")
+
         # 5. Post-Stitch Master Seam & Continuity Audit (Pattern B)
         if len(valid_clips) >= 2 and state.stitched_video_path:
             master_report = await evaluate_stitched_master(

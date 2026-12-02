@@ -158,6 +158,9 @@ class GenerateRequest(BaseModel):
     tts_model: Optional[str] = "gemini-3.8-flash-tts"
     tts_voice: Optional[str] = "Kore"
     tts_style: Optional[str] = ""
+    enable_tts_soundtrack: Optional[bool] = False
+    enable_lyria_music: Optional[bool] = False
+    music_prompt: Optional[str] = None
     reference_assets_b64: Optional[List[str]] = None
     reference_audio_b64: Optional[List[str]] = None
     auto_preprocess_refs: Optional[bool] = True
@@ -186,6 +189,9 @@ class ShotRegenerateRequest(BaseModel):
     tts_model: Optional[str] = "gemini-3.8-flash-tts"
     tts_voice: Optional[str] = "Kore"
     tts_style: Optional[str] = ""
+    enable_tts_soundtrack: Optional[bool] = False
+    enable_lyria_music: Optional[bool] = False
+    music_prompt: Optional[str] = None
     reference_assets_b64: Optional[List[str]] = None
     reference_audio_b64: Optional[List[str]] = None
     shots: Optional[List[Dict[str, Any]]] = None
@@ -245,6 +251,34 @@ class ResumePipelineRequest(BaseModel):
     run_id: str
     max_attempts: Optional[int] = None
     draft_mode: Optional[bool] = None
+
+
+class AudioTTSRequest(BaseModel):
+    text: str
+    voice_name: Optional[str] = "Kore"
+    language_code: Optional[str] = None
+    style: Optional[str] = ""
+    model_name: Optional[str] = "gemini-3.8-flash-tts"
+    run_id: Optional[str] = None
+
+
+class AudioLyriaRequest(BaseModel):
+    prompt: str
+    negative_prompt: Optional[str] = "vocals, singing, speech, distortion, harsh noise"
+    seed: Optional[int] = None
+    run_id: Optional[str] = None
+
+
+class AudioMixRequest(BaseModel):
+    run_id: Optional[str] = None
+    session_id: Optional[str] = None
+    stitched_video: Optional[str] = None
+    voiceover_audio_url: Optional[str] = None
+    music_audio_url: Optional[str] = None
+    video_audio_volume: float = 0.35
+    voiceover_volume: float = 1.0
+    music_volume: float = 0.28
+    duck_music_under_vo: bool = True
 
 
 @contextlib.asynccontextmanager
@@ -467,6 +501,9 @@ async def start_pipeline_endpoint(req: GenerateRequest):
             "tts_model": req.tts_model or "gemini-3.8-flash-tts",
             "tts_voice": req.tts_voice or "Kore",
             "tts_style": req.tts_style or "",
+            "enable_tts_soundtrack": bool(req.enable_tts_soundtrack),
+            "enable_lyria_music": bool(req.enable_lyria_music),
+            "music_prompt": req.music_prompt,
             "reference_assets_b64": req.reference_assets_b64 or [],
             "reference_audio_b64": req.reference_audio_b64 or [],
             "auto_preprocess_refs": True if req.auto_preprocess_refs is None else bool(req.auto_preprocess_refs),
@@ -696,6 +733,9 @@ async def run_adk_pipeline_background(adk_session: Session):
             tts_model=tts_model or "gemini-3.8-flash-tts",
             tts_voice=tts_voice or "Kore",
             tts_style=tts_style or "",
+            enable_tts_soundtrack=bool(state_dict.get("enable_tts_soundtrack", False)),
+            enable_lyria_music=bool(state_dict.get("enable_lyria_music", False)),
+            music_prompt=state_dict.get("music_prompt"),
             reference_assets_b64=reference_assets_b64,
             reference_audio_b64=reference_audio_b64,
             auto_preprocess_refs=bool(state_dict.get("auto_preprocess_refs", True)),
@@ -1936,9 +1976,10 @@ async def proxy_gcs_media(bucket_name: str, blob_path: str):
     lower = blob_path.lower()
     media_type = (
         "video/mp4" if lower.endswith(".mp4")
-        else ("image/png" if lower.endswith(".png")
-              else ("image/jpeg" if lower.endswith((".jpg", ".jpeg"))
-                    else ("image/webp" if lower.endswith(".webp") else "application/octet-stream")))
+        else ("audio/wav" if lower.endswith(".wav")
+              else ("image/png" if lower.endswith(".png")
+                    else ("image/jpeg" if lower.endswith((".jpg", ".jpeg"))
+                          else ("image/webp" if lower.endswith(".webp") else "application/octet-stream"))))
     )
     return Response(
         content=data,
@@ -2024,5 +2065,108 @@ async def load_benchmark_case_endpoint(case_id: str):
         "status": "ok",
         "case": matched,
         "references": refs_payload,
+    }
+
+
+@app.post("/api/audio/tts")
+async def generate_tts_soundtrack_endpoint(req: AudioTTSRequest):
+    """Generates a standalone Gemini 3.8 TTS voiceover WAV track and persists it to GCS."""
+    from app.tools.audio_studio import synthesize_voiceover_soundtrack
+
+    if not req.text or not req.text.strip():
+        raise HTTPException(status_code=400, detail="Provide voiceover text for Gemini 3.8 TTS.")
+    try:
+        wav_bytes, meta = await asyncio.to_thread(
+            synthesize_voiceover_soundtrack,
+            text=req.text.strip(),
+            voice_name=req.voice_name or "Kore",
+            language_code=req.language_code,
+            style=req.style or "",
+            model_name=req.model_name or Config.TTS_MODEL,
+        )
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"Gemini 3.8 TTS failed: {err}") from err
+
+    ts_bust = int(asyncio.get_event_loop().time() * 1000)
+    fn = f"voiceover_{ts_bust}.wav"
+    local_p = os.path.join(OUTPUT_DIR, fn)
+    with open(local_p, "wb") as fp:
+        fp.write(wav_bytes)
+    audio_url = await asyncio.to_thread(_persist_stitched_output_url, local_p, fn, req.run_id, ts_bust)
+    return {"status": "ok", "audio_url": audio_url, "meta": meta}
+
+
+@app.post("/api/audio/lyria")
+async def generate_lyria_music_endpoint(req: AudioLyriaRequest):
+    """Generates an instrumental background music WAV track via Vertex AI Lyria (`lyria-002`)."""
+    from app.tools.audio_studio import generate_lyria_music_wav
+
+    if not req.prompt or not req.prompt.strip():
+        raise HTTPException(status_code=400, detail="Provide a music style prompt for Lyria.")
+    try:
+        wav_bytes, meta = await asyncio.to_thread(
+            generate_lyria_music_wav,
+            prompt=req.prompt.strip(),
+            negative_prompt=req.negative_prompt or "vocals, singing, speech, distortion",
+            seed=req.seed,
+        )
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"Lyria music generation failed: {err}") from err
+
+    ts_bust = int(asyncio.get_event_loop().time() * 1000)
+    fn = f"lyria_bgm_{ts_bust}.wav"
+    local_p = os.path.join(OUTPUT_DIR, fn)
+    with open(local_p, "wb") as fp:
+        fp.write(wav_bytes)
+    audio_url = await asyncio.to_thread(_persist_stitched_output_url, local_p, fn, req.run_id, ts_bust)
+    return {"status": "ok", "audio_url": audio_url, "meta": meta}
+
+
+@app.post("/api/audio/mix")
+async def mix_audio_soundtrack_endpoint(req: AudioMixRequest):
+    """Mixes Gemini 3.8 TTS voiceover and/or Lyria music bed into the master video (0s video gen)."""
+    from app.tools.audio_studio import mix_soundtrack_into_video
+
+    active_run_id = req.run_id or req.session_id
+    video_p = _resolve_local_media_path(req.stitched_video, "output_stitched_30s.mp4", run_id=active_run_id)
+    if not video_p:
+        candidates = sorted(
+            [
+                os.path.join(OUTPUT_DIR, f)
+                for f in os.listdir(OUTPUT_DIR)
+                if f.startswith("output_stitched") and f.endswith(".mp4")
+            ],
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        video_p = candidates[0] if candidates else None
+    if not video_p:
+        raise HTTPException(status_code=404, detail="Master video not found locally or in GCS for audio mixing.")
+
+    vo_p = _resolve_local_media_path(req.voiceover_audio_url, "voiceover_soundtrack.wav", run_id=active_run_id) if req.voiceover_audio_url else None
+    bgm_p = _resolve_local_media_path(req.music_audio_url, "lyria_music.wav", run_id=active_run_id) if req.music_audio_url else None
+    if not vo_p and not bgm_p:
+        raise HTTPException(status_code=400, detail="Generate or provide at least one voiceover or Lyria music track first.")
+
+    ts_bust = int(asyncio.get_event_loop().time() * 1000)
+    out_fn = f"output_stitched_mastered_{ts_bust}.mp4"
+    out_p = os.path.join(OUTPUT_DIR, out_fn)
+    await asyncio.to_thread(
+        mix_soundtrack_into_video,
+        video_p,
+        out_p,
+        vo_p,
+        bgm_p,
+        req.video_audio_volume,
+        req.voiceover_volume,
+        req.music_volume,
+        req.duck_music_under_vo,
+    )
+    mastered_url = await asyncio.to_thread(_persist_stitched_output_url, out_p, out_fn, active_run_id, ts_bust)
+    return {
+        "status": "ok",
+        "stitched_video": mastered_url,
+        "voiceover_mixed": bool(vo_p),
+        "music_mixed": bool(bgm_p),
     }
 

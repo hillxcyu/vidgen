@@ -405,3 +405,58 @@ async def test_director_decides_shot_count_and_per_shot_durations(tmp_path):
     assert out.num_shots == 4
     assert [s.duration_sec for s in out.shots] == [6, 8, 10, 6]
     assert sum(s.duration_sec for s in out.shots) == 30
+
+
+def _make_dummy_wav(path: str, seconds: float = 2.0, rate: int = 24000, channels: int = 1) -> str:
+    """Creates a small valid RIFF WAV file for FFMPEG mixing tests."""
+    import wave
+
+    n_frames = int(seconds * rate)
+    samples = np.zeros(n_frames * channels, dtype=np.int16)
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(samples.tobytes())
+    return path
+
+
+def test_tts_lyria_audio_studio_and_ffmpeg_mix(tmp_path):
+    """Tests Lyria client, FFMPEG voiceover+music sidechain mix, Audio endpoints, and UI controls."""
+    import base64
+    from app.fast_api_app import app
+    from app.tools.audio_studio import detect_language_code, generate_lyria_music_wav, mix_soundtrack_into_video
+    from app.tools.stitcher import _has_audio_stream
+
+    assert detect_language_code("Hello world") == "en-US"
+    assert detect_language_code("你好世界") == "cmn-CN"
+
+    vid = _make_dummy_mp4(str(tmp_path / "base.mp4"), seconds=3.0)
+    vo = _make_dummy_wav(str(tmp_path / "vo.wav"), seconds=2.0, rate=24000, channels=1)
+    bgm = _make_dummy_wav(str(tmp_path / "bgm.wav"), seconds=2.5, rate=48000, channels=2)
+    out_mp4 = str(tmp_path / "mastered.mp4")
+
+    res_p = mix_soundtrack_into_video(vid, out_mp4, voiceover_wav_path=vo, music_wav_path=bgm, duck_music_under_vo=True)
+    assert os.path.exists(res_p)
+    assert _has_audio_stream(res_p)
+
+    with open(bgm, "rb") as fp:
+        bgm_bytes = fp.read()
+
+    mock_creds = MagicMock()
+    mock_creds.token = "fake-token"
+    mock_http_resp = MagicMock()
+    mock_http_resp.read.return_value = json.dumps({
+        "predictions": [{"bytesBase64Encoded": base64.b64encode(bgm_bytes).decode("ascii")}]
+    }).encode("utf-8")
+    mock_http_resp.__enter__.return_value = mock_http_resp
+
+    with patch("app.tools.audio_studio.google.auth.default", return_value=(mock_creds, "proj")), \
+         patch("app.tools.audio_studio.urllib.request.urlopen", return_value=mock_http_resp):
+        wav_out, meta = generate_lyria_music_wav("warm cinematic piano", project_id="proj")
+    assert wav_out.startswith(b"RIFF")
+    assert meta["model"] == "lyria-002"
+
+    html = TestClient(app).get("/").text
+    for elem in ("enableTtsSoundtrackCheckbox", "enableLyriaMusicCheckbox", "btnGenTts", "btnGenLyria", "btnMixSoundtrack"):
+        assert elem in html
