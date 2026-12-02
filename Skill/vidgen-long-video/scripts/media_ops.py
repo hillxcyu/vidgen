@@ -5,7 +5,8 @@ Provides deterministic frame extraction, 5.0s audio-intact video tail extraction
 seam frame alignment and frame-exact FFMPEG prefix trimming, R2V studio-white Frame-0 lock detection,
 post-seam jump-cut detection, labeled audit keyframe extraction (KEY FRAME A/M/B), trailing 0.20s
 RMS audio cutoff telemetry, Levenshtein WER scoring, Agentic Video Understanding Part construction,
-and 80ms xfade/acrossfade multi-clip stitching with zero ADK framework dependencies.
+80ms xfade/acrossfade multi-clip stitching, DI Reinhard LAB color matching + film grain, J/L-cut EDL
+stitching, and 3-stem -14 LUFS soundtrack mixing with zero ADK framework dependencies.
 """
 # /// script
 # requires-python = ">=3.10"
@@ -24,6 +25,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -749,6 +751,447 @@ def stitch_videos(
     return abs_out
 
 
+def compute_clip_lab_stats(
+    video_path: str,
+    sample_frames: int = 8,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Computes per-channel CIE LAB (mean, std) statistics across evenly sampled frames."""
+    if not video_path or not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
+        return None
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return None
+
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        n_samples = max(1, int(sample_frames or 8))
+        frames: List[np.ndarray] = []
+
+        if total_frames > 0:
+            if total_frames <= n_samples:
+                indices = list(range(total_frames))
+            else:
+                indices = sorted({int(round(i * (total_frames - 1) / (n_samples - 1))) for i in range(n_samples)})
+            for idx in indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                ok, frame = cap.read()
+                if ok and frame is not None and frame.size > 0:
+                    frames.append(frame)
+
+        if not frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            while len(frames) < n_samples:
+                ok, frame = cap.read()
+                if not ok or frame is None or frame.size == 0:
+                    break
+                frames.append(frame)
+
+        if not frames:
+            return None
+
+        means = []
+        stds = []
+        for frame in frames:
+            lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
+            mean, std = cv2.meanStdDev(lab)
+            means.append(mean.reshape(3))
+            stds.append(std.reshape(3))
+
+        means_arr = np.stack(means, axis=0)
+        stds_arr = np.stack(stds, axis=0)
+        global_mean = np.mean(means_arr, axis=0).astype(np.float32)
+        global_var = np.mean(stds_arr ** 2 + (means_arr - global_mean) ** 2, axis=0)
+        global_std = np.maximum(np.sqrt(global_var), 1e-3).astype(np.float32)
+        return global_mean, global_std
+    finally:
+        cap.release()
+
+
+def color_match_clip_to_reference(
+    src_path: str,
+    ref_stats: Optional[Tuple[np.ndarray, np.ndarray]],
+    dst_path: str,
+    strength: float = 0.65,
+) -> str:
+    """Applies Reinhard LAB mean/std color transfer from `ref_stats` onto `src_path`, preserving audio."""
+    if not os.path.exists(src_path):
+        raise FileNotFoundError(f"Source clip not found: {src_path}")
+
+    abs_src = os.path.abspath(src_path)
+    abs_dst = os.path.abspath(dst_path)
+    os.makedirs(os.path.dirname(abs_dst), exist_ok=True)
+
+    blend = max(0.0, min(1.0, float(strength)))
+    if ref_stats is None or blend <= 0.0:
+        if abs_src != abs_dst:
+            shutil.copy2(abs_src, abs_dst)
+        return abs_dst
+
+    src_stats = compute_clip_lab_stats(abs_src)
+    if src_stats is None:
+        if abs_src != abs_dst:
+            shutil.copy2(abs_src, abs_dst)
+        return abs_dst
+
+    src_mean, src_std = src_stats
+    ref_mean, ref_std = ref_stats
+    src_mean = np.asarray(src_mean, dtype=np.float32).reshape(3)
+    src_std = np.maximum(np.asarray(src_std, dtype=np.float32).reshape(3), 1e-3)
+    ref_mean = np.asarray(ref_mean, dtype=np.float32).reshape(3)
+    ref_std = np.maximum(np.asarray(ref_std, dtype=np.float32).reshape(3), 1e-3)
+
+    ratio = np.clip(ref_std / src_std, 0.5, 2.0).astype(np.float32)
+    alpha = ((1.0 - blend) + blend * ratio).astype(np.float32)
+    beta = (blend * (ref_mean - src_mean * ratio)).astype(np.float32)
+
+    cap = cv2.VideoCapture(abs_src)
+    if not cap.isOpened():
+        if abs_src != abs_dst:
+            shutil.copy2(abs_src, abs_dst)
+        return abs_dst
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+    if fps <= 0.0 or fps > 240.0:
+        fps = 24.0
+
+    ok, first_frame = cap.read()
+    if not ok or first_frame is None or first_frame.size == 0:
+        cap.release()
+        if abs_src != abs_dst:
+            shutil.copy2(abs_src, abs_dst)
+        return abs_dst
+
+    h, w = first_frame.shape[:2]
+    has_audio = _has_audio_stream(abs_src)
+    fd, tmp_out = tempfile.mkstemp(suffix=".mp4", dir=os.path.dirname(abs_dst))
+    os.close(fd)
+
+    cmd: List[str] = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-pix_fmt", "bgr24",
+        "-s", f"{w}x{h}",
+        "-r", f"{fps:.6f}",
+        "-i", "-",
+    ]
+    if has_audio:
+        cmd.extend([
+            "-i", abs_src,
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "18",
+            "-video_track_timescale", "90000",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-movflags", "+faststart",
+            tmp_out,
+        ])
+    else:
+        cmd.extend([
+            "-map", "0:v:0",
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "18",
+            "-video_track_timescale", "90000",
+            "-movflags", "+faststart",
+            tmp_out,
+        ])
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        frame = first_frame
+        while True:
+            lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
+            matched_lab = np.clip(lab * alpha + beta, 0.0, 255.0).astype(np.uint8)
+            matched_bgr = cv2.cvtColor(matched_lab, cv2.COLOR_LAB2BGR)
+            if proc.stdin is not None:
+                proc.stdin.write(matched_bgr.tobytes())
+            ok, frame = cap.read()
+            if not ok or frame is None or frame.size == 0:
+                break
+        if proc.stdin is not None:
+            proc.stdin.close()
+        _, stderr_bytes = proc.communicate()
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"FFMPEG color-match pass failed: {stderr_bytes.decode('utf-8', errors='ignore')}"
+            )
+        os.replace(tmp_out, abs_dst)
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
+        raise
+    finally:
+        cap.release()
+
+    return abs_dst
+
+
+def stitch_videos_with_edl(
+    shot_paths_by_index: Dict[Any, str],
+    edl_items: List[Dict[str, Any]],
+    output_path: str,
+    enable_color_match: bool = False,
+    film_grain: float = 0.0,
+) -> str:
+    """Stitches clips according to an Edit Decision List (trim In/Out, reorder, J/L cuts, DI color match & grain).
+
+    Args:
+        shot_paths_by_index: Mapping of 1-based `shot_index` -> local MP4 file path.
+        edl_items: Ordered list of EDL dicts (`shot_index`, `order`, `trim_start_sec`,
+            `trim_end_sec`, `transition_out`, optional `audio_offset_sec`).
+        output_path: Target MP4 output path.
+        enable_color_match: When True and 2+ clips are present, Reinhard-matches subsequent clips
+            to the first kept clip's CIE LAB palette.
+        film_grain: Optional unified film grain strength (`0.0` to `15.0`).
+
+    Returns:
+        Absolute path to the rendered master MP4.
+    """
+    if not edl_items:
+        raise ValueError("edl_items cannot be empty")
+
+    sorted_items = sorted(edl_items, key=lambda x: int(x.get("order", 0)))
+    resolved: List[Dict[str, Any]] = []
+    for item in sorted_items:
+        s_idx = int(item["shot_index"])
+        path = shot_paths_by_index.get(s_idx) or shot_paths_by_index.get(str(s_idx))
+        if not path or not os.path.exists(path):
+            raise FileNotFoundError(f"EDL shot #{s_idx} video not found: {path}")
+        raw_dur = max(0.5, get_video_duration(path))
+        t_start = max(0.0, float(item.get("trim_start_sec") or 0.0))
+        t_end_raw = item.get("trim_end_sec")
+        t_end = raw_dur if t_end_raw is None else min(raw_dur, float(t_end_raw))
+        if t_end <= t_start + 0.25:
+            t_start = 0.0
+            t_end = raw_dur
+        trans = str(item.get("transition_out") or "hard_cut").strip().lower()
+        raw_audio_off = float(item.get("audio_offset_sec") or 0.0)
+        audio_off = round(max(-1.5, min(1.5, raw_audio_off)), 3)
+        resolved.append({
+            "shot_index": s_idx,
+            "path": os.path.abspath(path),
+            "raw_dur": raw_dur,
+            "trim_start": round(t_start, 3),
+            "trim_end": round(t_end, 3),
+            "kept_dur": max(0.25, round(t_end - t_start, 3)),
+            "transition_out": trans,
+            "audio_offset_sec": audio_off,
+        })
+
+    if resolved:
+        resolved[-1]["audio_offset_sec"] = 0.0
+
+    abs_out = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(abs_out), exist_ok=True)
+    grain = max(0.0, min(15.0, float(film_grain or 0.0)))
+
+    with tempfile.TemporaryDirectory() as cm_tmpdir:
+        if enable_color_match and len(resolved) >= 2:
+            ref_stats = compute_clip_lab_stats(resolved[0]["path"])
+            if ref_stats is not None:
+                for idx in range(1, len(resolved)):
+                    matched_path = os.path.join(cm_tmpdir, f"cm_{idx}_{resolved[idx]['shot_index']}.mp4")
+                    resolved[idx]["path"] = color_match_clip_to_reference(
+                        resolved[idx]["path"],
+                        ref_stats,
+                        matched_path,
+                    )
+
+        cap = cv2.VideoCapture(resolved[0]["path"])
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
+        fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        cap.release()
+        w = max(2, w - (w % 2))
+        h = max(2, h - (h % 2))
+        fps_int = max(1, int(round(fps)))
+
+        n = len(resolved)
+        has_audio_flags = [_has_audio_stream(r["path"]) for r in resolved]
+        any_have_audio = any(has_audio_flags)
+        any_audio_offset = (
+            any_have_audio
+            and n > 1
+            and any(abs(r["audio_offset_sec"]) > 0.01 for r in resolved[:-1])
+        )
+        any_xfade = n > 1 and any(
+            r["transition_out"] == "crossfade_80ms" and r["kept_dur"] >= 0.5
+            for r in resolved[:-1]
+        )
+
+        cmd = ["ffmpeg", "-y"]
+        for r in resolved:
+            cmd.extend(["-i", r["path"]])
+
+        filter_parts: List[str] = []
+        for idx, r in enumerate(resolved):
+            t0 = r["trim_start"]
+            t1 = r["trim_end"]
+            d_kept = r["kept_dur"]
+            filter_parts.append(
+                f"[{idx}:v:0]trim=start={t0:.4f}:end={t1:.4f},setpts=PTS-STARTPTS,"
+                f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,"
+                f"fps={fps_int},settb=1/{fps_int},format=yuv420p,setsar=1[v{idx}]"
+            )
+            if any_have_audio and not any_audio_offset:
+                if has_audio_flags[idx]:
+                    filter_parts.append(
+                        f"[{idx}:a:0]atrim=start={t0:.4f}:end={t1:.4f},asetpts=PTS-STARTPTS,"
+                        f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                        f"apad=whole_dur={d_kept:.4f},atrim=0:{d_kept:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                    )
+                else:
+                    filter_parts.append(
+                        f"anullsrc=r=48000:cl=stereo,atrim=0:{d_kept:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                    )
+
+        v_out_label = "[v_pre]" if grain > 0.0 else "[outv]"
+
+        if n == 1:
+            filter_parts.append(f"[v0]copy{v_out_label}")
+            if any_have_audio:
+                filter_parts.append("[a0]acopy[outa]")
+        else:
+            v_starts: List[float] = [0.0]
+            v_ends: List[float] = [resolved[0]["kept_dur"]]
+
+            if any_xfade:
+                prev_v = "[v0]"
+                cum_dur = resolved[0]["kept_dur"]
+                for idx in range(1, n):
+                    prev_trans = resolved[idx - 1]["transition_out"]
+                    xf_dur = 0.08 if (prev_trans == "crossfade_80ms" and resolved[idx]["kept_dur"] >= 0.5) else 0.001
+                    offset = max(0.0, cum_dur - xf_dur)
+                    v_starts.append(offset)
+                    v_ends.append(offset + resolved[idx]["kept_dur"])
+                    is_last = idx == n - 1
+                    out_v = v_out_label if is_last else f"[vx{idx}]"
+                    cfr_suffix = "" if is_last else f",fps={fps_int},settb=1/{fps_int}"
+                    filter_parts.append(
+                        f"{prev_v}[v{idx}]xfade=transition=fade:duration={xf_dur:.4f}:offset={offset:.4f}{cfr_suffix}{out_v}"
+                    )
+                    cum_dur = offset + resolved[idx]["kept_dur"]
+                    prev_v = out_v
+
+                if any_have_audio and not any_audio_offset:
+                    prev_a = "[a0]"
+                    for idx in range(1, n):
+                        prev_trans = resolved[idx - 1]["transition_out"]
+                        xf_dur = 0.08 if (prev_trans == "crossfade_80ms" and resolved[idx]["kept_dur"] >= 0.5) else 0.001
+                        out_a = "[outa]" if idx == n - 1 else f"[ax{idx}]"
+                        filter_parts.append(
+                            f"{prev_a}[a{idx}]acrossfade=d={xf_dur:.4f}:c1=qsin:c2=qsin{out_a}"
+                        )
+                        prev_a = out_a
+            else:
+                cur_t = resolved[0]["kept_dur"]
+                for idx in range(1, n):
+                    v_starts.append(cur_t)
+                    cur_t += resolved[idx]["kept_dur"]
+                    v_ends.append(cur_t)
+
+                if any_have_audio and not any_audio_offset:
+                    concat_inputs = "".join(f"[v{i}][a{i}]" for i in range(n))
+                    filter_parts.append(f"{concat_inputs}concat=n={n}:v=1:a=1{v_out_label}[outa]")
+                else:
+                    concat_inputs = "".join(f"[v{i}]" for i in range(n))
+                    filter_parts.append(f"{concat_inputs}concat=n={n}:v=1:a=0{v_out_label}")
+
+            if any_audio_offset:
+                total_dur = max(0.25, v_ends[-1])
+                for idx, r in enumerate(resolved):
+                    t0 = r["trim_start"]
+                    t1 = r["trim_end"]
+                    raw_d = r["raw_dur"]
+                    in_off = resolved[idx - 1]["audio_offset_sec"] if idx > 0 else 0.0
+                    out_off = r["audio_offset_sec"] if idx < n - 1 else 0.0
+
+                    in_j_lead = min(abs(in_off), max(0.1, resolved[idx - 1]["kept_dur"] * 0.75), 1.5) if in_off < -0.01 else 0.0
+                    in_l_trail = min(in_off, max(0.1, r["kept_dur"] * 0.75), 1.5) if in_off > 0.01 else 0.0
+                    out_j_lead = min(abs(out_off), max(0.1, r["kept_dur"] * 0.75), 1.5) if out_off < -0.01 else 0.0
+                    out_l_trail = min(out_off, max(0.1, resolved[idx + 1]["kept_dur"] * 0.75), 1.5) if out_off > 0.01 else 0.0
+
+                    a_t0 = max(0.0, t0 - min(t0, in_j_lead))
+                    a_start = max(0.0, v_starts[idx] - in_j_lead)
+
+                    if out_l_trail > 0.0:
+                        avail_post = max(0.0, raw_d - t1)
+                        post_used = min(avail_post, out_l_trail)
+                        a_t1 = t1 + post_used
+                        need_synth_tail = max(0.0, out_l_trail - post_used)
+                    else:
+                        a_t1 = t1
+                        need_synth_tail = 0.0
+
+                    base_a_dur = max(0.25, a_t1 - a_t0)
+                    clip_a_dur = base_a_dur + need_synth_tail
+
+                    if has_audio_flags[idx]:
+                        chain = (
+                            f"[{idx}:a:0]atrim=start={a_t0:.4f}:end={a_t1:.4f},asetpts=PTS-STARTPTS,"
+                            f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                            f"apad=whole_dur={base_a_dur:.4f},atrim=0:{base_a_dur:.4f},asetpts=PTS-STARTPTS"
+                        )
+                        if need_synth_tail > 0.02:
+                            chain += (
+                                f",aecho=0.75:0.65:85:0.35,"
+                                f"apad=whole_dur={clip_a_dur:.4f},atrim=0:{clip_a_dur:.4f},asetpts=PTS-STARTPTS"
+                            )
+                    else:
+                        chain = f"anullsrc=r=48000:cl=stereo,atrim=0:{clip_a_dur:.4f},asetpts=PTS-STARTPTS"
+
+                    if in_j_lead > 0.0 or in_l_trail > 0.0:
+                        fi_dur = min(0.35, max(0.08, in_j_lead if in_j_lead > 0.0 else in_l_trail * 0.7), clip_a_dur * 0.4)
+                        chain += f",afade=t=in:st=0:d={fi_dur:.4f}"
+
+                    if out_l_trail > 0.0 or out_j_lead > 0.0:
+                        fo_dur = min(clip_a_dur * 0.5, max(0.12, out_l_trail if out_l_trail > 0.0 else min(0.35, out_j_lead)))
+                        fo_st = max(0.0, clip_a_dur - fo_dur - 0.005)
+                        chain += f",afade=t=out:st={fo_st:.4f}:d={fo_dur:.4f}"
+
+                    delay_ms = int(round(a_start * 1000.0))
+                    if delay_ms > 0:
+                        chain += f",adelay={delay_ms}|{delay_ms}"
+
+                    chain += f"[a{idx}]"
+                    filter_parts.append(chain)
+
+                mix_inputs = "".join(f"[a{i}]" for i in range(n))
+                filter_parts.append(
+                    f"{mix_inputs}amix=inputs={n}:duration=longest:dropout_transition=0:normalize=0,"
+                    f"apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f},asetpts=PTS-STARTPTS,"
+                    f"alimiter=limit=0.95[outa]"
+                )
+
+        if grain > 0.0:
+            filter_parts.append(f"[v_pre]noise=alls={grain:.2f}:allf=t+u[outv]")
+
+        filter_complex = ";".join(filter_parts)
+        cmd.extend(["-filter_complex", filter_complex, "-map", "[outv]"])
+        if any_have_audio:
+            cmd.extend(["-map", "[outa]"])
+        cmd.extend([
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "18",
+            "-video_track_timescale", "90000",
+        ])
+        if any_have_audio:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000"])
+        cmd.extend(["-movflags", "+faststart", abs_out])
+
+        try:
+            subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+        except subprocess.CalledProcessError as err:
+            raise RuntimeError(
+                f"FFMPEG EDL stitching failed: {err.stderr.decode('utf-8', errors='ignore')}"
+            ) from err
+    return abs_out
+
+
 def ensure_riff_wav_bytes(
     audio_bytes: bytes,
     sample_rate: int = 24000,
@@ -902,6 +1345,154 @@ def mix_voiceover_onto_video(
         subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
         if in_place:
             os.replace(tmp_out, abs_out)
+    finally:
+        if in_place and os.path.exists(tmp_out):
+            os.remove(tmp_out)
+    return abs_out
+
+
+def mix_soundtrack_into_video(
+    video_path: str,
+    output_path: str,
+    voiceover_wav_path: Optional[str] = None,
+    music_wav_path: Optional[str] = None,
+    duck_music_under_vo: bool = True,
+    dialogue_gain: float = 1.0,
+    ambience_gain: float = 0.85,
+    music_gain: float = 0.35,
+    normalize_lufs: bool = True,
+    fade_out_sec: float = 1.2,
+    video_audio_volume: Optional[float] = None,
+    voiceover_volume: Optional[float] = None,
+    music_volume: Optional[float] = None,
+) -> str:
+    """Mixes 3-stem audio (Dialogue/VO + Ambience/Native + Music) via FFMPEG with -14 LUFS mastering.
+
+    Supports all stem combinations: (VO + Music + Native), (VO + Native), (Music + Native),
+    (Native-only loudness/gain master), and silent video inputs. Safe when `output_path == video_path`.
+    Applies smooth fade-in/fade-out on the music bed, automatic `sidechaincompress` ducking
+    when both voiceover and music are present, and EBU R128 `-14 LUFS` loudness normalization.
+    """
+    if not os.path.exists(video_path):
+        raise FileNotFoundError(f"Video not found: {video_path}")
+    has_vo = bool(voiceover_wav_path and os.path.exists(voiceover_wav_path) and os.path.getsize(voiceover_wav_path) > 0)
+    has_bgm = bool(music_wav_path and os.path.exists(music_wav_path) and os.path.getsize(music_wav_path) > 0)
+
+    eff_ambience = (
+        float(video_audio_volume)
+        if (video_audio_volume is not None and ambience_gain == 0.85)
+        else float(ambience_gain)
+    )
+    eff_dialogue = (
+        float(voiceover_volume)
+        if (voiceover_volume is not None and dialogue_gain == 1.0)
+        else float(dialogue_gain)
+    )
+    eff_music = (
+        float(music_volume)
+        if (music_volume is not None and music_gain == 0.35)
+        else float(music_gain)
+    )
+
+    abs_vid = os.path.abspath(video_path)
+    abs_out = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(abs_out), exist_ok=True)
+
+    raw_vid_dur = get_video_duration(abs_vid)
+    vid_dur = max(0.25, raw_vid_dur) if raw_vid_dur > 0.0 else 1.0
+    has_native_stream = _has_audio_stream(abs_vid)
+    vid_has_audio = has_native_stream and (eff_ambience > 0.01 or (not has_vo and not has_bgm))
+
+    if not has_vo and not has_bgm and not vid_has_audio:
+        if abs_vid != abs_out:
+            shutil.copy2(abs_vid, abs_out)
+        return abs_out
+
+    cmd: List[str] = ["ffmpeg", "-y", "-i", abs_vid]
+    next_idx = 1
+    vo_idx: Optional[int] = None
+    bgm_idx: Optional[int] = None
+
+    if has_vo and voiceover_wav_path:
+        cmd.extend(["-i", os.path.abspath(voiceover_wav_path)])
+        vo_idx = next_idx
+        next_idx += 1
+    if has_bgm and music_wav_path:
+        cmd.extend(["-i", os.path.abspath(music_wav_path)])
+        bgm_idx = next_idx
+        next_idx += 1
+
+    fade_out_d = max(0.0, min(float(fade_out_sec or 0.0), vid_dur * 0.5))
+    fade_out_start = max(0.0, round(vid_dur - fade_out_d, 3))
+    filter_parts: List[str] = []
+    mix_labels: List[str] = []
+
+    if vid_has_audio:
+        filter_parts.append(
+            f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"volume={max(0.0, eff_ambience):.3f},"
+            f"apad=whole_dur={vid_dur:.4f},atrim=0:{vid_dur:.4f},asetpts=PTS-STARTPTS[orig_a]"
+        )
+        mix_labels.append("[orig_a]")
+
+    if vo_idx is not None:
+        filter_parts.append(
+            f"[{vo_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"volume={max(0.0, eff_dialogue):.3f},"
+            f"apad=whole_dur={vid_dur:.4f},atrim=0:{vid_dur:.4f},asetpts=PTS-STARTPTS[vo_raw]"
+        )
+        if bgm_idx is not None and duck_music_under_vo:
+            filter_parts.append("[vo_raw]asplit=2[vo_mix][vo_sc]")
+            mix_labels.append("[vo_mix]")
+        else:
+            mix_labels.append("[vo_raw]")
+
+    if bgm_idx is not None:
+        fade_chain = "afade=t=in:st=0:d=0.5"
+        if fade_out_d > 0.01:
+            fade_chain += f",afade=t=out:st={fade_out_start:.3f}:d={fade_out_d:.3f}"
+        filter_parts.append(
+            f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"aloop=loop=-1:size=2000000000,atrim=0:{vid_dur:.4f},asetpts=PTS-STARTPTS,"
+            f"volume={max(0.0, eff_music):.3f},"
+            f"{fade_chain}[bgm_raw]"
+        )
+        if vo_idx is not None and duck_music_under_vo:
+            filter_parts.append(
+                "[bgm_raw][vo_sc]sidechaincompress=threshold=0.02:ratio=5:attack=40:release=350[bgm_duck]"
+            )
+            mix_labels.append("[bgm_duck]")
+        else:
+            mix_labels.append("[bgm_raw]")
+
+    loudnorm_chain = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000," if normalize_lufs else ""
+    if len(mix_labels) == 1:
+        filter_parts.append(f"{mix_labels[0]}{loudnorm_chain}alimiter=limit=0.95[outa]")
+    else:
+        filter_parts.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=2:normalize=0,"
+            f"{loudnorm_chain}alimiter=limit=0.95[outa]"
+        )
+
+    in_place = abs_out == abs_vid
+    tmp_out = abs_out + ".mix_tmp.mp4" if in_place else abs_out
+    cmd.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", "0:v:0",
+        "-map", "[outa]",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-movflags", "+faststart",
+        tmp_out,
+    ])
+    try:
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+        if in_place:
+            os.replace(tmp_out, abs_out)
+    except subprocess.CalledProcessError as err:
+        raise RuntimeError(
+            f"FFMPEG soundtrack mixing failed: {err.stderr.decode('utf-8', errors='ignore')}"
+        ) from err
     finally:
         if in_place and os.path.exists(tmp_out):
             os.remove(tmp_out)
@@ -1110,6 +1701,32 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_chunk.add_argument("--max-chunks", type=int, default=5)
     p_chunk.add_argument("--output-dir", default=None, help="Optional directory to write chunk_k.wav files.")
 
+    p_cm = sub.add_parser("color-match", help="Reinhard LAB color-match a clip to a reference clip.")
+    p_cm.add_argument("--src", required=True, help="Source MP4 path to color-grade.")
+    p_cm.add_argument("--ref", required=True, help="Reference MP4 path for LAB palette stats.")
+    p_cm.add_argument("--output", required=True, help="Output color-matched MP4 path.")
+    p_cm.add_argument("--strength", type=float, default=0.65, help="Color transfer blend strength (0.0-1.0).")
+    p_cm.add_argument("--sample-frames", type=int, default=8, help="Reference frames to sample.")
+
+    p_edl = sub.add_parser("edl-stitch", help="Stitch clips from an EDL JSON (trims, J/L cuts, DI color-match, grain).")
+    p_edl.add_argument("--clips-json", required=True, help="JSON mapping shot_index -> MP4 path.")
+    p_edl.add_argument("--edl-json", required=True, help="JSON list of EDL item dicts.")
+    p_edl.add_argument("--output", required=True, help="Output master MP4 path.")
+    p_edl.add_argument("--enable-color-match", action="store_true", help="Enable Reinhard LAB DI color match.")
+    p_edl.add_argument("--film-grain", type=float, default=0.0, help="Film grain strength (0.0-15.0).")
+
+    p_mix = sub.add_parser("mix-soundtrack", help="Mix 3-stem audio (VO + Native + Music) with -14 LUFS mastering.")
+    p_mix.add_argument("--video", required=True, help="Input MP4 path.")
+    p_mix.add_argument("--output", required=True, help="Output mastered MP4 path.")
+    p_mix.add_argument("--voiceover", default=None, help="Optional voiceover WAV path.")
+    p_mix.add_argument("--music", default=None, help="Optional music WAV path.")
+    p_mix.add_argument("--no-duck", action="store_true", help="Disable sidechain music ducking under VO.")
+    p_mix.add_argument("--dialogue-gain", type=float, default=1.0)
+    p_mix.add_argument("--ambience-gain", type=float, default=0.85)
+    p_mix.add_argument("--music-gain", type=float, default=0.35)
+    p_mix.add_argument("--no-lufs", action="store_true", help="Disable EBU R128 -14 LUFS normalization.")
+    p_mix.add_argument("--fade-out-sec", type=float, default=1.2)
+
     return parser
 
 
@@ -1246,6 +1863,62 @@ def _dispatch_cli_command(args: argparse.Namespace) -> int:
             "sample_rate_hz": sr,
             "chunks_count": len(chunks_b64),
             "chunk_files": written_files,
+        }))
+        return 0
+
+    if args.command == "color-match":
+        ref_stats = compute_clip_lab_stats(args.ref, sample_frames=args.sample_frames)
+        out = color_match_clip_to_reference(
+            args.src,
+            ref_stats,
+            args.output,
+            strength=args.strength,
+        )
+        print(json.dumps({
+            "status": "ok",
+            "output": out,
+            "duration_sec": round(get_video_duration(out), 3),
+        }))
+        return 0
+
+    if args.command == "edl-stitch":
+        with open(args.clips_json, "r", encoding="utf-8") as fp:
+            clips_raw = json.load(fp)
+        with open(args.edl_json, "r", encoding="utf-8") as fp:
+            edl_items = json.load(fp)
+        shot_paths = {int(k): v for k, v in clips_raw.items()}
+        out = stitch_videos_with_edl(
+            shot_paths_by_index=shot_paths,
+            edl_items=edl_items,
+            output_path=args.output,
+            enable_color_match=bool(args.enable_color_match),
+            film_grain=args.film_grain,
+        )
+        print(json.dumps({
+            "status": "ok",
+            "output": out,
+            "duration_sec": round(get_video_duration(out), 3),
+        }))
+        return 0
+
+    if args.command == "mix-soundtrack":
+        out = mix_soundtrack_into_video(
+            video_path=args.video,
+            output_path=args.output,
+            voiceover_wav_path=args.voiceover,
+            music_wav_path=args.music,
+            duck_music_under_vo=not bool(args.no_duck),
+            dialogue_gain=args.dialogue_gain,
+            ambience_gain=args.ambience_gain,
+            music_gain=args.music_gain,
+            normalize_lufs=not bool(args.no_lufs),
+            fade_out_sec=args.fade_out_sec,
+        )
+        print(json.dumps({
+            "status": "ok",
+            "output": out,
+            "duration_sec": round(get_video_duration(out), 3),
+            "has_audio": _has_audio_stream(out),
         }))
         return 0
 
