@@ -89,6 +89,9 @@
       <button id="stopBtn" onclick="stopActivePipeline()" class="hidden px-2.5 py-1.5 rounded-lg bg-[var(--error)] text-white text-xs font-semibold hover:opacity-90 cursor-pointer">
         ■ Stop Run
       </button>
+      <button id="btnDeleteActiveRun" onclick="deleteActiveProject()" class="hidden px-2.5 py-1.5 rounded-lg border border-[var(--card-border)] bg-[var(--card)] text-xs font-medium text-[var(--muted)] hover:border-[var(--error)] hover:text-[var(--error)] cursor-pointer" title="Delete current saved project">
+        🗑 Delete Project
+      </button>
       <button id="btnShowBrief" onclick="showLandingPage()" class="hidden px-2.5 py-1.5 rounded-lg border border-[var(--card-border)] bg-[var(--card)] text-xs font-medium hover:border-[var(--primary)] cursor-pointer">
         + New Brief
       </button>
@@ -585,8 +588,12 @@
       document.getElementById("studioView").classList.add("hidden");
       document.getElementById("topStepper").classList.add("xl:hidden");
       document.getElementById("btnShowBrief").classList.add("hidden");
+      const delBtn = document.getElementById("btnDeleteActiveRun");
+      if (delBtn) delBtn.classList.add("hidden");
       if (studio.shots.length > 0 || studio.stitchedVideoUrl) {
         document.getElementById("btnShowStudio").classList.remove("hidden");
+      } else {
+        document.getElementById("btnShowStudio").classList.add("hidden");
       }
     }
 
@@ -596,6 +603,8 @@
       document.getElementById("topStepper").classList.remove("xl:hidden");
       document.getElementById("btnShowBrief").classList.remove("hidden");
       document.getElementById("btnShowStudio").classList.add("hidden");
+      const delBtn = document.getElementById("btnDeleteActiveRun");
+      if (delBtn) delBtn.classList.toggle("hidden", !studio.runId);
       renderStudio();
     }
 
@@ -1146,9 +1155,15 @@
 
     function updateResumeButtonVisibility() {
       const btn = document.getElementById("btnResumeRun");
-      if (!btn) return;
-      const hasIncomplete = !studio.isRunning && studio.runId && studio.shots.some(s => s.status !== "completed" || !s.video_url);
-      btn.classList.toggle("hidden", !hasIncomplete);
+      if (btn) {
+        const hasIncomplete = !studio.isRunning && studio.runId && studio.shots.some(s => s.status !== "completed" || !s.video_url);
+        btn.classList.toggle("hidden", !hasIncomplete);
+      }
+      const delBtn = document.getElementById("btnDeleteActiveRun");
+      if (delBtn) {
+        const inStudio = !document.getElementById("studioView").classList.contains("hidden");
+        delBtn.classList.toggle("hidden", !(inStudio && studio.runId));
+      }
     }
 
     async function resumeAutosavedRun() {
@@ -1735,31 +1750,81 @@
         const done = r.completed_shots != null ? r.completed_shots : (r.shots || []).filter(s => s.status === "completed").length;
         const isPartial = r.status && r.status !== "completed";
         const badge = isPartial
-          ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px]">AUTOSAVED ${done}/${total}</span>`
+          ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px] shrink-0">AUTOSAVED ${done}/${total}</span>`
           : `<span class="text-[var(--primary)] font-semibold shrink-0">Open →</span>`;
         return `
-        <button type="button" onclick="openSavedRun(${idx})" class="text-left p-3.5 rounded-xl bg-[var(--card)] border border-[var(--card-border)] hover:border-[var(--primary)] transition cursor-pointer flex items-center justify-between gap-2">
-          <div class="min-w-0">
+        <div role="button" tabindex="0" onclick="openSavedRun(${idx})" class="text-left p-3.5 rounded-xl bg-[var(--card)] border border-[var(--card-border)] hover:border-[var(--primary)] transition cursor-pointer flex items-center justify-between gap-2">
+          <div class="min-w-0 flex-1">
             <div class="font-semibold text-sm truncate">${escapeHtml(r.original_intent || r.run_id)}</div>
             <div class="text-[var(--muted)] mt-0.5">${total} shots · ${escapeHtml(r.resolution || "720p")}</div>
           </div>
-          ${badge}
-        </button>`;
+          <div class="flex items-center gap-2 shrink-0">
+            ${badge}
+            <button type="button" onclick="event.stopPropagation(); deleteSavedRun(${idx})" class="px-2 py-1 rounded-md border border-[var(--card-border)] bg-[var(--bg)] text-[var(--muted)] hover:border-[var(--error)] hover:text-[var(--error)] text-xs cursor-pointer" title="Delete project" aria-label="Delete project">🗑</button>
+          </div>
+        </div>`;
       }).join("");
 
       rightList.innerHTML = studio.savedRuns.map((r, idx) => {
         const total = r.num_shots || (r.shots || []).length;
         const done = r.completed_shots != null ? r.completed_shots : (r.shots || []).filter(s => s.status === "completed").length;
         const isPartial = r.status && r.status !== "completed";
+        const isCurrent = studio.runId && studio.runId === r.run_id;
         return `
-        <div onclick="openSavedRun(${idx})" class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--card-border)] hover:border-[var(--primary)] cursor-pointer space-y-1">
-          <div class="flex items-center justify-between gap-1">
-            <span class="font-semibold truncate">${escapeHtml(r.original_intent || r.run_id)}</span>
+        <div onclick="openSavedRun(${idx})" class="p-2.5 rounded-lg bg-[var(--card)] border ${isCurrent ? "border-[var(--primary)]" : "border-[var(--card-border)]"} hover:border-[var(--primary)] cursor-pointer space-y-1">
+          <div class="flex items-center justify-between gap-1.5">
+            <span class="font-semibold truncate flex-1">${escapeHtml(r.original_intent || r.run_id)}</span>
             ${isPartial ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px] shrink-0">${done}/${total}</span>` : ""}
+            <button type="button" onclick="event.stopPropagation(); deleteSavedRun(${idx})" class="px-1.5 py-0.5 rounded border border-[var(--card-border)] bg-[var(--bg)] text-[var(--muted)] hover:border-[var(--error)] hover:text-[var(--error)] text-[11px] shrink-0 cursor-pointer" title="Delete project" aria-label="Delete project">🗑</button>
           </div>
           <div class="text-[var(--muted)]">${total} shots · ${escapeHtml(r.resolution || "720p")}</div>
         </div>`;
       }).join("");
+    }
+
+    async function deleteSavedRun(idx) {
+      const r = studio.savedRuns[idx];
+      if (!r || !r.run_id) return;
+      await deleteProjectById(r.run_id, r.original_intent || r.run_id);
+    }
+
+    async function deleteActiveProject() {
+      if (!studio.runId) {
+        showToast("No saved project is currently loaded.", true);
+        return;
+      }
+      await deleteProjectById(studio.runId, studio.originalIntent || studio.runId);
+    }
+
+    async function deleteProjectById(runId, label) {
+      const shortLabel = String(label || runId).slice(0, 60);
+      if (!confirm(`Delete project "${shortLabel}"? This will remove it from Recent Projects and storage.`)) {
+        return;
+      }
+      try {
+        const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `Delete failed (${res.status})`);
+        const wasActive = studio.runId === runId;
+        studio.savedRuns = (studio.savedRuns || []).filter(item => item.run_id !== runId);
+        if (wasActive) {
+          studio.runId = null;
+          studio.sessionId = null;
+          studio.originalIntent = "";
+          studio.shots = [];
+          studio.edl = [];
+          studio.assetLibrary = [];
+          studio.stitchedVideoUrl = null;
+          studio.selectedShotIndex = null;
+          studio.directorReview = null;
+          localStorage.removeItem("vidgen_active_session_id");
+          showLandingPage();
+        }
+        renderSavedRuns();
+        showToast(`Deleted project: ${shortLabel}`);
+      } catch (err) {
+        showToast(`Delete failed: ${err.message}`, true);
+      }
     }
 
     function openSavedRun(idx) {
