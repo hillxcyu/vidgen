@@ -9,6 +9,12 @@ class EditDecisionItem(BaseModel):
     trim_end_sec: Optional[float] = None
     raw_duration_sec: float = 10.0
     transition_out: Literal["hard_cut", "crossfade_80ms", "none"] = "hard_cut"
+    audio_offset_sec: float = Field(
+        default=0.0,
+        ge=-2.0,
+        le=2.0,
+        description="Negative = J-cut (next shot audio leads in early); Positive = L-cut (audio trails over cut).",
+    )
     action: str = "KEEP"
     editor_note: str = ""
 
@@ -46,6 +52,20 @@ class ReferenceAsset(BaseModel):
     preview_url: Optional[str] = None
 
 
+class ShotTake(BaseModel):
+    """Represents a single rendered take in a shot's non-destructive Dailies Take Bin."""
+
+    take_id: str
+    attempt: int = 1
+    video_path: Optional[str] = None
+    video_url: Optional[str] = None
+    quality_score: Optional[float] = None
+    prompt: str = ""
+    resolution: str = "720p"
+    source: Literal["auto", "remake", "conform", "extend"] = "auto"
+    created_at: Optional[str] = None
+
+
 class VideoShot(BaseModel):
     shot_index: int
     prompt: str
@@ -55,6 +75,9 @@ class VideoShot(BaseModel):
     mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend", "tpvg_tts"]] = None
     mode_rationale: Optional[str] = None
     duration_sec: int = Field(default=10, ge=4, le=15)
+    screen_direction: Optional[str] = None
+    lighting_lens_note: Optional[str] = None
+    location_id: Optional[str] = None
     asset_ids: List[str] = Field(default_factory=list)
     video_path: Optional[str] = None
     draft_video_path: Optional[str] = None
@@ -64,6 +87,8 @@ class VideoShot(BaseModel):
     detected_genmedia_issues: List[str] = Field(default_factory=list)
     transcript_wer: Optional[float] = None
     edit_goal: Optional[str] = None
+    takes: List[ShotTake] = Field(default_factory=list)
+    active_take_id: Optional[str] = None
     status: str = "pending"
 
 
@@ -76,6 +101,9 @@ class StoryboardEntry(BaseModel):
     mode_override: Optional[Literal["reference", "i2v_chaining", "video_extend", "tpvg_tts"]] = None
     mode_rationale: Optional[str] = None
     duration_sec: int = Field(default=10, ge=4, le=15)
+    screen_direction: Optional[str] = None
+    lighting_lens_note: Optional[str] = None
+    location_id: Optional[str] = None
     asset_ids: List[str] = Field(default_factory=list)
     visual_elements: List[str] = Field(default_factory=list)
 
@@ -105,6 +133,9 @@ class PipelineState(BaseModel):
     auto_preprocess_refs: bool = True
     auto_editor_cut: bool = True
     auto_director_review: bool = True
+    pause_after_preprod: bool = False
+    enable_color_match: bool = True
+    film_grain: float = 0.0
     preprocessed_reference_metadata: List[Dict[str, Any]] = Field(default_factory=list)
     asset_library: List[ReferenceAsset] = Field(default_factory=list)
     style_bible: Optional[str] = None
