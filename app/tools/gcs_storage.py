@@ -160,8 +160,8 @@ def save_run(
     completed_count = 0
     if shots:
         for shot in shots:
-            shot_copy = dict(shot)
-            s_idx = shot.get("shot_index", 1)
+            shot_copy = shot.model_dump() if hasattr(shot, "model_dump") else dict(shot)
+            s_idx = shot_copy.get("shot_index", 1)
             local_clip = os.path.join(output_dir, f"shot_{s_idx}.mp4")
             local_first_frame = os.path.join(output_dir, f"shot_{s_idx}_first_frame.png")
             local_frame = os.path.join(output_dir, f"shot_{s_idx}_last_frame.png")
@@ -181,6 +181,41 @@ def save_run(
                     completed_count += 1
             elif shot_copy.get("status") == "completed" and (shot_copy.get("video_url") or shot_copy.get("gcs_video_url")):
                 completed_count += 1
+
+            # Persist Take Bin ("Dailies") clips to GCS so takes survive Cloud Run recycles
+            raw_takes = shot_copy.get("takes")
+            if isinstance(raw_takes, list):
+                processed_takes: List[Dict[str, Any]] = []
+                for take in raw_takes:
+                    t_copy = take.model_dump() if hasattr(take, "model_dump") else dict(take)
+                    t_id = str(t_copy.get("take_id") or "")
+                    t_vpath = str(t_copy.get("video_path") or "")
+                    t_vurl = str(t_copy.get("video_url") or "")
+                    candidate_paths: List[str] = []
+                    if t_vpath and os.path.isabs(t_vpath):
+                        candidate_paths.append(t_vpath)
+                    if t_vurl.startswith("/output/"):
+                        candidate_paths.append(os.path.join(output_dir, os.path.basename(t_vurl.split("?", 1)[0])))
+                    if t_vpath.startswith("/output/"):
+                        candidate_paths.append(os.path.join(output_dir, os.path.basename(t_vpath.split("?", 1)[0])))
+                    if t_id:
+                        candidate_paths.append(os.path.join(output_dir, f"shot_{s_idx}_{t_id}.mp4"))
+                    local_take = next(
+                        (p for p in candidate_paths if p and os.path.exists(p) and os.path.getsize(p) > 0),
+                        None,
+                    )
+                    if local_take:
+                        take_fn = os.path.basename(local_take)
+                        if not t_copy.get("video_url"):
+                            t_copy["video_url"] = f"/output/{take_fn}"
+                        if bucket:
+                            take_blob = f"showcase/{run_id}/{take_fn}"
+                            take_gcs_url = upload_file_to_gcs(bucket, local_take, take_blob)
+                            if take_gcs_url:
+                                t_copy["gcs_video_url"] = take_gcs_url
+                                t_copy["video_url"] = gcs_proxy_url(bucket.name, take_blob)
+                    processed_takes.append(t_copy)
+                shot_copy["takes"] = processed_takes
 
             if os.path.exists(local_first_frame):
                 f0_blob = f"showcase/{run_id}/shot_{s_idx}_first_frame.png"
