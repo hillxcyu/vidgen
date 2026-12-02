@@ -502,11 +502,28 @@ async def plan_and_generate_shot_assets_async(
         {
             "scene_number": sb.scene_number,
             "camera_angle": sb.camera_angle,
+            "location_id": getattr(sb, "location_id", None),
             "description": sb.description,
             "mode_override": sb.mode_override,
         }
         for sb in state.storyboard
     ]
+
+    loc_to_scenes: Dict[str, List[int]] = {}
+    for sb in state.storyboard:
+        raw_loc = getattr(sb, "location_id", None)
+        loc = raw_loc.strip() if isinstance(raw_loc, str) and raw_loc.strip() else None
+        if loc:
+            loc_to_scenes.setdefault(loc, []).append(sb.scene_number)
+    recurring_locations = {loc: snums for loc, snums in loc_to_scenes.items() if len(snums) >= 2}
+    location_line = ""
+    if loc_to_scenes:
+        location_line = f"Scene Locations (`location_id` -> scene_numbers): {json.dumps(loc_to_scenes, ensure_ascii=False)}\n"
+        if recurring_locations:
+            location_line += (
+                "Recurring Locations (2+ scenes — MUST each have 1 canonical `category='environment'` location plate): "
+                f"{json.dumps(recurring_locations, ensure_ascii=False)}\n"
+            )
 
     style_bible = getattr(state, "style_bible", None)
     style_bible_line = (
@@ -518,6 +535,7 @@ async def plan_and_generate_shot_assets_async(
         "You are the Pre-Production Asset Planner for a multi-shot Gemini Omni R2V commercial.\n"
         f"Original Brief: {state.original_intent}\n"
         f"{style_bible_line}"
+        f"{location_line}"
         f"Existing Canonical Anchors (MUST REUSE whenever possible): {json.dumps(existing_summary, ensure_ascii=False)}\n"
         f"Storyboard Scenes: {json.dumps(scenes_summary, ensure_ascii=False)}\n\n"
         "RULES:\n"
@@ -525,7 +543,10 @@ async def plan_and_generate_shot_assets_async(
         "2. ALWAYS reuse an existing anchor's `asset_id` (`reuse_existing_asset_id`) if that character/object already exists.\n"
         "3. Only define a NEW anchor if a shot introduces a character/animal/object NOT in existing anchors, OR if a shot requires a distinct visual state/outfit variant — "
         "in which case set `derived_from_asset_id` to the base character/object's `asset_id` so Nano Banana preserves exact identity.\n"
-        "4. In `shot_assignments`, assign EACH `scene_number` ONLY the `asset_ids` (1 to 4 max) that ACTUALLY appear on screen in that shot. Do NOT include absent characters/objects.\n"
+        "4. For each recurring `location_id` (appearing in 2+ scenes), define 1 canonical `category='environment'` location plate anchor "
+        "(describing the physical setting, architecture, and atmosphere with zero people/characters, rendered in the project style_bible) "
+        "and assign that location plate's `asset_id` in `shot_assignments` to EVERY scene sharing that `location_id`.\n"
+        "5. In `shot_assignments`, assign EACH `scene_number` ONLY the `asset_ids` (1 to 4 max) that ACTUALLY appear on screen in that shot. Do NOT include absent characters/objects.\n"
         "Return strict JSON matching the schema."
     )
 
@@ -567,7 +588,7 @@ async def plan_and_generate_shot_assets_async(
                 spec.description,
                 spec.category,
                 base_b64,
-                "1:1",
+                "16:9" if spec.category == "environment" else "1:1",
                 active_client,
                 style_bible,
             )
@@ -593,8 +614,8 @@ async def plan_and_generate_shot_assets_async(
             print(f"[AssetPlanner Notice] Nano Banana anchor generation failed for '{spec.asset_id}': {gen_err}")
             return None
 
-    # Cap total new generated anchors per run to 5 for latency/cost discipline
-    for batch in (base_specs[:4], variant_specs[:2]):
+    # Cap total new generated anchors per run to 5-6 for latency/cost discipline
+    for batch in (base_specs[:5], variant_specs[:2]):
         if not batch:
             continue
         results = await asyncio.gather(*(_gen_spec(sp) for sp in batch))
@@ -610,6 +631,44 @@ async def plan_and_generate_shot_assets_async(
         if not valid_ids and library_by_id:
             valid_ids = list(library_by_id.keys())[:MAX_OMNI_IMAGE_REFS]
         sb.asset_ids = valid_ids
+
+    # 3b. Deterministic post-check: keep/assign any generated environment anchor across recurring location_ids (2+ scenes)
+    if recurring_locations:
+        env_assets = [a for a in library_by_id.values() if a.category == "environment"]
+        for loc in recurring_locations:
+            loc_norm = "".join(c if c.isalnum() or c == "_" else "_" for c in loc.lower()).strip("_")
+            matched_env_id: Optional[str] = None
+            for sb in state.storyboard:
+                if (getattr(sb, "location_id", None) or "").strip() == loc:
+                    for aid in sb.asset_ids:
+                        asset = library_by_id.get(aid)
+                        if asset and asset.category == "environment":
+                            matched_env_id = aid
+                            break
+                if matched_env_id:
+                    break
+            if not matched_env_id and env_assets:
+                for asset in env_assets:
+                    aid_norm = asset.asset_id.lower()
+                    lbl_norm = "".join(c if c.isalnum() or c == "_" else "_" for c in asset.label.lower()).strip("_")
+                    if (
+                        loc_norm in aid_norm
+                        or aid_norm in loc_norm
+                        or (lbl_norm and (loc_norm in lbl_norm or lbl_norm in loc_norm))
+                    ):
+                        matched_env_id = asset.asset_id
+                        break
+                if not matched_env_id and len(recurring_locations) == 1 and len(env_assets) == 1:
+                    matched_env_id = env_assets[0].asset_id
+
+            if matched_env_id:
+                for sb in state.storyboard:
+                    if (getattr(sb, "location_id", None) or "").strip() == loc:
+                        if matched_env_id not in sb.asset_ids:
+                            if len(sb.asset_ids) < MAX_OMNI_IMAGE_REFS:
+                                sb.asset_ids.append(matched_env_id)
+                            else:
+                                sb.asset_ids[-1] = matched_env_id
 
     state.asset_library = list(library_by_id.values())
     # Keep state.reference_assets_b64 populated for backward compatibility with R2V helpers
