@@ -220,9 +220,13 @@
 
         <div class="flex items-center justify-between flex-wrap gap-3 pt-1">
           <div class="flex items-center gap-4 text-xs flex-wrap">
-            <label class="flex items-center gap-1.5 cursor-pointer font-medium">
+            <label class="flex items-center gap-1.5 cursor-pointer font-medium" title="Approve Style Bible, Storyboard &amp; Anchors before rendering">
+              <input id="pauseAfterPreprodCheckbox" type="checkbox" class="accent-[var(--primary)]" />
+              <span>Pause for Greenlight</span>
+            </label>
+            <label class="flex items-center gap-1.5 cursor-pointer font-medium" title="Fast iteration at 360p; conform to 1080p after picture lock">
               <input id="draftModeCheckbox" type="checkbox" checked class="accent-[var(--primary)]" />
-              <span>Draft Mode (360p → Upscale)</span>
+              <span>360p Rough Cut (Offline Draft)</span>
             </label>
             <span class="text-[var(--primary)] font-medium">Auto-Director + Editor Cut + Master Review: ON</span>
           </div>
@@ -312,8 +316,40 @@
       </div>
     </aside>
 
-    <!-- ZONE 2: CENTER STAGE — PROGRAM MONITOR + NLE EDITOR + LIVE SHOT CARDS -->
+    <!-- ZONE 2: CENTER STAGE — GREENLIGHT GATE + PROGRAM MONITOR + NLE EDITOR + LIVE SHOT CARDS -->
     <main class="flex-1 flex flex-col min-w-0 min-h-0 bg-[var(--content)] overflow-y-auto p-4 space-y-4">
+
+      <!-- Interactive Pre-Vis Greenlight Approval Panel -->
+      <section id="greenlightPanel" class="hidden rounded-xl border-2 border-[var(--warning)] bg-[var(--card)] p-4 space-y-4 shadow-xl shrink-0">
+        <div class="flex items-center justify-between gap-2 flex-wrap border-b border-[var(--card-border)] pb-3">
+          <div class="space-y-0.5">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-bold text-[var(--warning)]">🎬 Pre-Vis Greenlight Gate</span>
+              <span class="text-[11px] px-2 py-0.5 rounded-full bg-[var(--warning)]/15 border border-[var(--warning)] text-[var(--warning)] font-mono">AWAITING APPROVAL</span>
+            </div>
+            <p class="text-xs text-[var(--muted)]">Review and tweak your Style Bible, Storyboard Blocking/Lighting, and Nano Banana Anchors before rolling cameras.</p>
+          </div>
+          <button id="btnGreenlightRoll" type="button" onclick="greenlightAndRoll()" class="px-4 py-2 rounded-xl bg-[var(--success)] text-black text-xs font-bold hover:opacity-90 transition cursor-pointer shadow">
+            🎬 Greenlight &amp; Roll Cameras
+          </button>
+        </div>
+
+        <div>
+          <label for="greenlightStyleBible" class="block text-xs font-semibold text-[var(--primary)] mb-1">Project Style Bible (Visual Look, Palette, Lens &amp; Medium Lock)</label>
+          <textarea id="greenlightStyleBible" rows="2" oninput="studio.styleBible = this.value" class="w-full rounded-lg bg-[var(--bg)] border border-[var(--card-border)] p-2.5 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="e.g. Anamorphic 35mm film, warm golden hour tungsten key, deep teal shadows..."></textarea>
+        </div>
+
+        <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+          <div class="xl:col-span-7 space-y-2">
+            <div class="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">Editable Storyboard &amp; Blocking</div>
+            <div id="greenlightShotsList" class="space-y-2 max-h-[340px] overflow-y-auto pr-1"></div>
+          </div>
+          <div class="xl:col-span-5 space-y-2">
+            <div class="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">Nano Banana Anchors &amp; Location Plates</div>
+            <div id="greenlightAssetsGrid" class="grid grid-cols-2 gap-2 max-h-[340px] overflow-y-auto pr-1"></div>
+          </div>
+        </div>
+      </section>
 
       <!-- Program Monitor & Interactive NLE Timeline -->
       <section class="rounded-xl border border-[var(--card-border)] bg-[var(--card)] overflow-hidden shrink-0">
@@ -328,6 +364,7 @@
             <button id="vbtn-editor" type="button" onclick="switchCenterView('editor')" class="tab-active px-2.5 py-1 rounded-md cursor-pointer">Editor Timeline</button>
             <button id="vbtn-board" type="button" onclick="switchCenterView('board')" class="px-2.5 py-1 rounded-md border border-[var(--card-border)] text-[var(--muted)] cursor-pointer">Shot Cards</button>
             <button id="btnDirectorReview" type="button" onclick="runDirectorReview()" class="px-2.5 py-1 rounded-md border border-[var(--warning)] text-[var(--warning)] font-semibold cursor-pointer">Director Review</button>
+            <button id="btnConformHd" type="button" onclick="conformTo1080p()" class="px-2.5 py-1 rounded-md border border-[var(--success)] text-[var(--success)] font-semibold hover:bg-[var(--success)] hover:text-black transition cursor-pointer" title="Upscale kept EDL shots to 1080p and re-stitch master">⚡ Conform to 1080p</button>
             <button id="btnRestitchEdl" type="button" onclick="applyCurrentEdl()" class="px-2.5 py-1 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] font-semibold cursor-pointer">Re-Stitch Master (0s Gen)</button>
           </div>
         </div>
@@ -402,6 +439,21 @@
           <span class="font-semibold">Editor EDL Decisions</span>
           <button type="button" onclick="toggleTrajectoryDrawer()" class="text-[var(--primary)] hover:underline cursor-pointer">Toggle Raw Logs</button>
         </div>
+        <!-- DI Color Match & Film Grain Controls -->
+        <div class="mx-3 mt-1.5 p-2.5 rounded-lg bg-[var(--card)] border border-[var(--card-border)] space-y-2 text-xs">
+          <div class="flex items-center justify-between gap-2">
+            <label class="flex items-center gap-1.5 cursor-pointer font-medium">
+              <input id="edlColorMatchCheckbox" type="checkbox" checked class="accent-[var(--primary)]" />
+              <span>Color Match (DI)</span>
+            </label>
+            <button type="button" onclick="applyCurrentEdl()" class="px-2 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-fg)] font-semibold text-[11px] cursor-pointer hover:opacity-90">Apply EDL + DI</button>
+          </div>
+          <div class="flex items-center gap-2">
+            <span class="text-[var(--muted)] shrink-0">Film Grain</span>
+            <input id="edlFilmGrainRange" type="range" min="0" max="10" step="0.5" value="0" oninput="document.getElementById('edlFilmGrainVal').textContent = this.value" class="flex-1 accent-[var(--primary)]" />
+            <span id="edlFilmGrainVal" class="font-mono w-7 text-right">0</span>
+          </div>
+        </div>
         <div id="edlListPanel" class="flex-1 overflow-y-auto p-3 space-y-2 text-xs">
           <div class="text-[var(--muted)]">No EDL entries yet.</div>
         </div>
@@ -467,11 +519,35 @@
             Generate Music (Lyria)
           </button>
           <audio id="lyriaAudioPlayer" controls class="hidden w-full h-8"></audio>
-          <div class="pt-1 border-t border-[var(--card-border)] space-y-2">
-            <label class="flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--muted)]">
-              <input id="duckMusicCheckbox" type="checkbox" checked class="accent-[var(--primary)]" />
-              <span>Auto-duck music under voiceover</span>
-            </label>
+          <div class="pt-2 border-t border-[var(--card-border)] space-y-2">
+            <div class="text-[11px] font-semibold text-[var(--fg)]">3-Stem Audio Mixer</div>
+            <div class="space-y-1.5 text-[11px]">
+              <div class="flex items-center gap-2">
+                <span class="w-16 text-[var(--muted)] shrink-0">Dialogue</span>
+                <input id="mixDialogueGain" type="range" min="0.0" max="2.0" step="0.05" value="1.0" oninput="document.getElementById('mixDialogueVal').textContent = Number(this.value).toFixed(2)" class="flex-1 accent-[var(--primary)]" />
+                <span id="mixDialogueVal" class="font-mono w-8 text-right">1.00</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <span class="w-16 text-[var(--muted)] shrink-0">Ambience</span>
+                <input id="mixAmbienceGain" type="range" min="0.0" max="2.0" step="0.05" value="0.85" oninput="document.getElementById('mixAmbienceVal').textContent = Number(this.value).toFixed(2)" class="flex-1 accent-[var(--primary)]" />
+                <span id="mixAmbienceVal" class="font-mono w-8 text-right">0.85</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <span class="w-16 text-[var(--muted)] shrink-0">Music</span>
+                <input id="mixMusicGain" type="range" min="0.0" max="1.5" step="0.05" value="0.35" oninput="document.getElementById('mixMusicVal').textContent = Number(this.value).toFixed(2)" class="flex-1 accent-[var(--success)]" />
+                <span id="mixMusicVal" class="font-mono w-8 text-right">0.35</span>
+              </div>
+            </div>
+            <div class="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+              <label class="flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--muted)]">
+                <input id="mixNormalizeLufs" type="checkbox" checked class="accent-[var(--primary)]" />
+                <span>-14 LUFS Loudness Norm</span>
+              </label>
+              <label class="flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--muted)]">
+                <input id="duckMusicCheckbox" type="checkbox" checked class="accent-[var(--primary)]" />
+                <span>Auto-duck BGM</span>
+              </label>
+            </div>
             <button id="btnMixSoundtrack" type="button" onclick="mixStudioSoundtrack()" class="w-full py-1.5 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] font-semibold hover:opacity-90 cursor-pointer">
               Mix Audio into Master (0s Video Gen)
             </button>
@@ -545,10 +621,12 @@
       chatSessionId: null,
       eventSource: null,
       isRunning: false,
+      awaitingGreenlight: false,
+      styleBible: "",
       originalIntent: "",
       stitchedVideoUrl: null,
       shots: [],            // Live shot cards + rendered video info
-      edl: [],              // Ordered EDL items [{shot_index, order, trim_start_sec, trim_end_sec, raw_duration_sec, transition_out, action, editor_note}]
+      edl: [],              // Ordered EDL items [{shot_index, order, trim_start_sec, trim_end_sec, raw_duration_sec, transition_out, audio_offset_sec, action, editor_note}]
       selectedEdlIdx: 0,
       selectedShotIndex: null,
       assetLibrary: [],     // Canonical pre-planned & user anchors [{asset_id, label, category, source, derived_from_asset_id, preview_url}]
@@ -822,7 +900,8 @@
       const targetTotalDuration = parseInt(document.getElementById("targetDurationSelect").value, 10) || 30;
       const aspectRatio = document.getElementById("aspectRatioSelect").value;
       const resolution = document.getElementById("resolutionSelect").value;
-      const draftMode = document.getElementById("draftModeCheckbox").checked;
+      const pauseAfterPreprod = document.getElementById("pauseAfterPreprodCheckbox")?.checked || false;
+      const draftMode = document.getElementById("draftModeCheckbox")?.checked || false;
       const maxAttempts = parseInt(document.getElementById("maxAttemptsSelect").value, 10) || 2;
       const voiceTranscript = document.getElementById("voiceTranscriptInput").value.trim() || null;
       const ttsVoice = document.getElementById("ttsVoiceSelect").value;
@@ -830,6 +909,8 @@
       const enableTtsSoundtrack = document.getElementById("enableTtsSoundtrackCheckbox")?.checked || false;
       const enableLyriaMusic = document.getElementById("enableLyriaMusicCheckbox")?.checked || false;
       const musicPrompt = document.getElementById("musicPromptInput")?.value.trim() || null;
+      const enableColorMatch = document.getElementById("edlColorMatchCheckbox")?.checked ?? true;
+      const filmGrain = parseFloat(document.getElementById("edlFilmGrainRange")?.value || "0") || 0;
 
       if (voiceTranscript) document.getElementById("studioTtsText").value = voiceTranscript;
       if (musicPrompt) document.getElementById("studioLyriaPrompt").value = musicPrompt;
@@ -841,6 +922,8 @@
       studio.selectedShotIndex = null;
       studio.directorReview = null;
       studio.stitchedVideoUrl = null;
+      studio.awaitingGreenlight = false;
+      studio.styleBible = "";
       studio.isRunning = true;
       document.getElementById("activeBriefPill").textContent = `Brief: ${prompt.slice(0, 42)}${prompt.length > 42 ? "…" : ""}`;
       document.getElementById("trajectoryLogPanel").innerHTML = "";
@@ -860,8 +943,11 @@
             mode: "auto",
             aspect_ratio: aspectRatio,
             resolution,
+            pause_after_preprod: pauseAfterPreprod,
             draft_mode: draftMode,
             draft_resolution: "360p",
+            enable_color_match: enableColorMatch,
+            film_grain: filmGrain,
             duration: 10,
             max_attempts: maxAttempts,
             voice_transcript: voiceTranscript,
@@ -927,6 +1013,11 @@
           spoken_dialogue: null,
           mode_override: "auto",
           mode_rationale: "",
+          screen_direction: null,
+          lighting_lens_note: null,
+          location_id: null,
+          takes: [],
+          active_take_id: null,
           raw_duration_sec: 10.0,
           video_url: null,
           quality_score: null,
@@ -1045,6 +1136,7 @@
       } else if (action === "GENERATE_STORYBOARD") {
         setStageProgress(2);
         const scenes = d.scenes || [];
+        if (d.style_bible !== undefined) studio.styleBible = d.style_bible || "";
         if (Array.isArray(d.asset_library) && d.asset_library.length) {
           studio.assetLibrary = d.asset_library;
         }
@@ -1063,7 +1155,12 @@
             mode_override: sc.mode_override || "reference",
             mode_rationale: sc.mode_rationale || "",
             duration_sec: sc.duration_sec || 10,
+            screen_direction: sc.screen_direction || null,
+            lighting_lens_note: sc.lighting_lens_note || null,
+            location_id: sc.location_id || null,
             asset_ids: Array.isArray(sc.asset_ids) ? sc.asset_ids : [],
+            takes: [],
+            active_take_id: null,
             raw_duration_sec: Number(sc.duration_sec || 10.0),
             video_url: null,
             quality_score: null,
@@ -1076,6 +1173,49 @@
         });
         setMasterPlaceholder("Auto-Director Storyboard Ready", `Generating ${studio.shots.length} shots with identity-locked anchors...`);
         renderStudio();
+      } else if (action === "AWAITING_GREENLIGHT") {
+        studio.isRunning = false;
+        studio.awaitingGreenlight = true;
+        localStorage.removeItem("vidgen_active_session_id");
+        document.getElementById("stopBtn").classList.add("hidden");
+        if (studio.eventSource) studio.eventSource.close();
+        if (d.run_id) studio.runId = d.run_id;
+        if (d.style_bible !== undefined) studio.styleBible = d.style_bible || "";
+        if (Array.isArray(d.asset_library)) studio.assetLibrary = d.asset_library;
+        if (Array.isArray(d.shots) && d.shots.length) {
+          studio.shots = d.shots.map((s, i) => {
+            const prev = studio.shots.find(p => p.shot_index === (s.shot_index || i + 1));
+            return {
+              shot_index: s.shot_index || i + 1,
+              screenwriting: s.screenwriting || prev?.screenwriting || s.prompt || s.description || "",
+              prompt: s.prompt || prev?.prompt || s.screenwriting || s.description || "",
+              spoken_dialogue: s.spoken_dialogue ?? prev?.spoken_dialogue ?? null,
+              evaluation_criteria: s.evaluation_criteria ?? prev?.evaluation_criteria ?? "",
+              mode_override: s.mode_override || prev?.mode_override || "reference",
+              mode_rationale: s.mode_rationale || prev?.mode_rationale || "",
+              duration_sec: Number(s.duration_sec || prev?.duration_sec || s.raw_duration_sec || 10),
+              screen_direction: s.screen_direction ?? prev?.screen_direction ?? null,
+              lighting_lens_note: s.lighting_lens_note ?? prev?.lighting_lens_note ?? null,
+              location_id: s.location_id ?? prev?.location_id ?? null,
+              asset_ids: Array.isArray(s.asset_ids) ? s.asset_ids : (prev?.asset_ids || []),
+              takes: Array.isArray(s.takes) ? s.takes : (prev?.takes || []),
+              active_take_id: s.active_take_id ?? prev?.active_take_id ?? null,
+              raw_duration_sec: Number(s.raw_duration_sec || s.duration_sec || prev?.raw_duration_sec || 10.0),
+              video_url: s.video_url || s.video_path || prev?.video_url || null,
+              quality_score: s.quality_score ?? prev?.quality_score ?? null,
+              rater_comments: prev?.rater_comments || [],
+              events: Array.isArray(s.events) && s.events.length ? s.events : (prev?.events || []),
+              is_remaking: false,
+              live_stage: "script",
+              status: s.status || "awaiting_approval",
+            };
+          });
+        }
+        setStageProgress(2);
+        setMasterPlaceholder("Pre-Vis Ready — Awaiting Greenlight", "Review Style Bible, Storyboard & Anchors above, then click 'Greenlight & Roll Cameras'.");
+        renderStudio();
+        loadSavedRuns();
+        showToast("Pre-Vis ready! Approve or edit before rolling cameras.");
       } else if (action === "REGENERATE_SHOT_START") {
         const sh = ensureShotCard(d.shot_index || 1);
         sh.is_remaking = true;
@@ -1108,6 +1248,8 @@
         const sh = ensureShotCard(d.shot_index || 1);
         sh.quality_score = d.score;
         sh.video_url = d.video_path ? `${d.video_path}?v=${Date.now()}` : sh.video_url;
+        if (Array.isArray(d.takes)) sh.takes = d.takes;
+        if (d.active_take_id !== undefined) sh.active_take_id = d.active_take_id;
         sh.live_stage = "rater";
         sh.status = "completed";
         sh.rater_comments = sh.rater_comments || [];
@@ -1151,6 +1293,7 @@
         renderShotCards();
       } else if (action === "COMPLETE_PIPELINE") {
         studio.isRunning = false;
+        studio.awaitingGreenlight = false;
         localStorage.removeItem("vidgen_active_session_id");
         document.getElementById("stopBtn").classList.add("hidden");
         if (studio.eventSource) studio.eventSource.close();
@@ -1182,6 +1325,12 @@
     function hydrateFromResult(res) {
       if (!res) return;
       if (res.run_id) studio.runId = res.run_id;
+      if (res.style_bible !== undefined) studio.styleBible = res.style_bible || "";
+      if (res.status === "awaiting_approval") {
+        studio.awaitingGreenlight = true;
+      } else if (res.status === "completed" || res.stitched_video_url || res.stitched_video) {
+        studio.awaitingGreenlight = false;
+      }
       if (Array.isArray(res.asset_library) && res.asset_library.length) {
         studio.assetLibrary = res.asset_library;
       }
@@ -1196,20 +1345,26 @@
             evaluation_criteria: s.evaluation_criteria || "",
             mode_override: s.mode_override || prev?.mode_override || "reference",
             mode_rationale: s.mode_rationale || prev?.mode_rationale || "",
+            duration_sec: Number(s.duration_sec || prev?.duration_sec || s.raw_duration_sec || 10),
+            screen_direction: s.screen_direction ?? prev?.screen_direction ?? null,
+            lighting_lens_note: s.lighting_lens_note ?? prev?.lighting_lens_note ?? null,
+            location_id: s.location_id ?? prev?.location_id ?? null,
             asset_ids: Array.isArray(s.asset_ids) ? s.asset_ids : (prev?.asset_ids || []),
+            takes: Array.isArray(s.takes) ? s.takes : (prev?.takes || []),
+            active_take_id: s.active_take_id ?? prev?.active_take_id ?? null,
             raw_duration_sec: Number(s.raw_duration_sec || prev?.raw_duration_sec || 10.0),
             video_url: s.video_url || s.video_path || prev?.video_url || null,
             quality_score: s.quality_score ?? prev?.quality_score ?? null,
             rater_comments: prev?.rater_comments || [],
             events: Array.isArray(s.events) && s.events.length ? s.events : (prev?.events || []),
             is_remaking: false,
-            live_stage: "rater",
+            live_stage: s.status === "awaiting_approval" ? "script" : "rater",
             status: s.status || "completed",
           };
         });
       }
       if (Array.isArray(res.edl) && res.edl.length) {
-        studio.edl = res.edl;
+        studio.edl = res.edl.map(it => ({ ...it, audio_offset_sec: Number(it.audio_offset_sec || 0.0) }));
       } else if (studio.shots.length && !studio.edl.length) {
         studio.edl = studio.shots.map((s, idx) => ({
           shot_index: s.shot_index,
@@ -1218,6 +1373,7 @@
           trim_end_sec: Number(s.raw_duration_sec || 10.0),
           raw_duration_sec: Number(s.raw_duration_sec || 10.0),
           transition_out: idx === studio.shots.length - 1 ? "none" : "crossfade_80ms",
+          audio_offset_sec: 0.0,
           action: "KEEP",
           editor_note: "Full clip retained.",
         }));
@@ -1263,8 +1419,238 @@
       }
     }
 
+    // ======================== PRE-VIS GREENLIGHT & CONFORM ========================
+    function renderGreenlightPanel() {
+      const panel = document.getElementById("greenlightPanel");
+      if (!panel) return;
+      if (!studio.awaitingGreenlight) {
+        panel.classList.add("hidden");
+        return;
+      }
+      panel.classList.remove("hidden");
+      const sbEl = document.getElementById("greenlightStyleBible");
+      if (sbEl && document.activeElement !== sbEl) {
+        sbEl.value = studio.styleBible || "";
+      }
+
+      const shotsEl = document.getElementById("greenlightShotsList");
+      if (shotsEl) {
+        if (!studio.shots.length) {
+          shotsEl.innerHTML = `<div class="p-3 rounded-lg bg-[var(--bg)] border border-[var(--card-border)] text-xs text-[var(--muted)]">No storyboard shots loaded.</div>`;
+        } else {
+          shotsEl.innerHTML = studio.shots.map((s, idx) => `
+            <div class="p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--card-border)] space-y-2 text-xs">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="flex items-center gap-1.5">
+                  <span class="font-bold text-[var(--primary)]">Shot #${s.shot_index}</span>
+                  <span class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono text-[10px]">${escapeHtml(s.mode_override || "reference")}</span>
+                  ${s.location_id ? `<span class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--success)]/50 text-[var(--success)] font-mono text-[10px]">📍 ${escapeHtml(s.location_id)}</span>` : ""}
+                </div>
+                <label class="flex items-center gap-1 text-[11px] text-[var(--muted)]">
+                  <span>Duration (s)</span>
+                  <input type="number" min="4" max="15" step="1" value="${Math.round(Number(s.duration_sec || s.raw_duration_sec || 10))}" onchange="updateGreenlightShotField(${idx}, 'duration_sec', Number(this.value))" class="w-14 rounded bg-[var(--card)] border border-[var(--card-border)] px-1.5 py-0.5 text-center font-mono text-[var(--fg)]" />
+                </label>
+              </div>
+              <textarea rows="2" oninput="updateGreenlightShotField(${idx}, 'description', this.value)" class="w-full rounded bg-[var(--card)] border border-[var(--card-border)] p-2 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Scene description...">${escapeHtml(s.screenwriting || s.prompt || "")}</textarea>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <input type="text" value="${escapeHtml(s.screen_direction || "")}" oninput="updateGreenlightShotField(${idx}, 'screen_direction', this.value)" class="rounded bg-[var(--card)] border border-[var(--card-border)] px-2 py-1 text-[11px] text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Screen direction (e.g. ⇄ L→R, facing right)" />
+                <input type="text" value="${escapeHtml(s.lighting_lens_note || "")}" oninput="updateGreenlightShotField(${idx}, 'lighting_lens_note', this.value)" class="rounded bg-[var(--card)] border border-[var(--card-border)] px-2 py-1 text-[11px] text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Lighting / lens (e.g. warm key, 35mm f/2)" />
+              </div>
+            </div>`).join("");
+        }
+      }
+
+      const assetsEl = document.getElementById("greenlightAssetsGrid");
+      if (assetsEl) {
+        if (!studio.assetLibrary || !studio.assetLibrary.length) {
+          assetsEl.innerHTML = `<div class="col-span-2 p-3 rounded-lg bg-[var(--bg)] border border-[var(--card-border)] text-xs text-[var(--muted)]">No Nano Banana anchors planned yet.</div>`;
+        } else {
+          assetsEl.innerHTML = studio.assetLibrary.map((a, idx) => {
+            const imgSrc = a.preview_url || a.image_b64 || "";
+            const isLoc = a.category === "environment";
+            return `
+              <div class="p-2 rounded-lg bg-[var(--bg)] border border-[var(--card-border)] space-y-1.5 text-xs">
+                ${imgSrc ? `<img src="${escapeHtml(imgSrc)}" class="w-full h-24 object-contain rounded bg-white border border-[var(--card-border)]" />` : `<div class="w-full h-24 rounded bg-[var(--card)] border border-[var(--card-border)] flex items-center justify-center text-[var(--muted)]">${escapeHtml(a.category || "asset")}</div>`}
+                <div class="flex items-center justify-between gap-1">
+                  <span class="font-semibold truncate" title="${escapeHtml(a.label || a.asset_id)}">${escapeHtml(a.label || a.asset_id)}</span>
+                  <span class="px-1 py-0 rounded font-mono text-[9px] border ${isLoc ? "border-[var(--success)]/60 text-[var(--success)]" : "border-[var(--card-border)] text-[var(--muted)]"}">${isLoc ? "LOCATION" : escapeHtml(a.category || "anchor")}</span>
+                </div>
+                <button type="button" onclick="regenerateAnchor(${idx}, this)" class="w-full py-1 rounded border border-[var(--primary)]/70 text-[var(--primary)] hover:bg-[var(--primary)] hover:text-white font-semibold text-[11px] cursor-pointer transition">
+                  ↻ Regenerate
+                </button>
+              </div>`;
+          }).join("");
+        }
+      }
+    }
+
+    function updateGreenlightShotField(idx, field, val) {
+      const s = studio.shots[idx];
+      if (!s) return;
+      if (field === "description") {
+        s.screenwriting = val;
+        s.prompt = val;
+      } else if (field === "duration_sec") {
+        const clamped = Math.max(4, Math.min(15, Number(val) || 10));
+        s.duration_sec = clamped;
+        s.raw_duration_sec = clamped;
+      } else {
+        s[field] = val;
+      }
+    }
+
+    async function regenerateAnchor(assetIdx, btnEl) {
+      const asset = studio.assetLibrary?.[assetIdx];
+      if (!asset) return;
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Regenerating…"; }
+      const styleBible = document.getElementById("greenlightStyleBible")?.value ?? studio.styleBible ?? "";
+      showToast(`Regenerating anchor '${asset.label || asset.asset_id}' via Nano Banana...`);
+      try {
+        const res = await fetch("/api/assets/regenerate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            run_id: studio.runId,
+            asset_id: asset.asset_id,
+            label: asset.label || asset.asset_id,
+            description: asset.description || asset.label || asset.asset_id,
+            category: asset.category || "character",
+            style_bible: styleBible || null,
+            derived_from_asset_id: asset.derived_from_asset_id || null,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Anchor regenerate failed");
+        if (data.asset) {
+          const updated = { ...asset, ...data.asset };
+          if (updated.preview_url && !String(updated.preview_url).startsWith("data:")) {
+            const sep = updated.preview_url.includes("?") ? "&" : "?";
+            updated.preview_url = `${updated.preview_url}${sep}v=${Date.now()}`;
+          }
+          studio.assetLibrary[assetIdx] = updated;
+        }
+        renderGreenlightPanel();
+        renderAssetsPanels();
+        showToast(`Regenerated anchor '${asset.label || asset.asset_id}'!`);
+      } catch (err) {
+        showToast(`Regenerate failed: ${err.message}`, true);
+      } finally {
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = "↻ Regenerate"; }
+      }
+    }
+
+    async function greenlightAndRoll() {
+      if (!studio.runId && !studio.sessionId) {
+        showToast("No active run to greenlight.", true);
+        return;
+      }
+      const btn = document.getElementById("btnGreenlightRoll");
+      if (btn) { btn.disabled = true; btn.textContent = "Rolling Cameras…"; }
+      const styleBible = document.getElementById("greenlightStyleBible")?.value ?? studio.styleBible ?? "";
+      studio.styleBible = styleBible;
+      const enableColorMatch = document.getElementById("edlColorMatchCheckbox")?.checked ?? true;
+      const filmGrain = parseFloat(document.getElementById("edlFilmGrainRange")?.value || "0") || 0;
+      const draftMode = document.getElementById("draftModeCheckbox")?.checked || false;
+      const resolution = document.getElementById("resolutionSelect")?.value || "720p";
+      const aspectRatio = document.getElementById("aspectRatioSelect")?.value || "16:9";
+      const enableTtsSoundtrack = document.getElementById("enableTtsSoundtrackCheckbox")?.checked || false;
+      const enableLyriaMusic = document.getElementById("enableLyriaMusicCheckbox")?.checked || false;
+      const musicPrompt = document.getElementById("musicPromptInput")?.value.trim() || null;
+
+      try {
+        const res = await fetch("/api/pipeline/greenlight", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            run_id: studio.runId || studio.sessionId,
+            session_id: studio.sessionId,
+            style_bible: styleBible,
+            shots: studio.shots.map(s => ({
+              shot_index: s.shot_index,
+              prompt: s.prompt || s.screenwriting || "",
+              screenwriting: s.screenwriting || s.prompt || "",
+              description: s.screenwriting || s.prompt || "",
+              duration_sec: Math.max(4, Math.min(15, Math.round(Number(s.duration_sec || s.raw_duration_sec || 10)))),
+              screen_direction: s.screen_direction || null,
+              lighting_lens_note: s.lighting_lens_note || null,
+              location_id: s.location_id || null,
+              mode_override: s.mode_override || null,
+              asset_ids: Array.isArray(s.asset_ids) ? s.asset_ids : [],
+              spoken_dialogue: s.spoken_dialogue || null,
+              evaluation_criteria: s.evaluation_criteria || null,
+            })),
+            enable_color_match: enableColorMatch,
+            film_grain: filmGrain,
+            draft_mode: draftMode,
+            resolution,
+            aspect_ratio: aspectRatio,
+            enable_tts_soundtrack: enableTtsSoundtrack,
+            enable_lyria_music: enableLyriaMusic,
+            music_prompt: musicPrompt,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Greenlight failed");
+        studio.awaitingGreenlight = false;
+        studio.isRunning = true;
+        studio.sessionId = data.session_id || studio.sessionId;
+        if (studio.sessionId) localStorage.setItem("vidgen_active_session_id", studio.sessionId);
+        document.getElementById("stopBtn").classList.remove("hidden");
+        setStageProgress(3);
+        setMasterPlaceholder("Cameras Rolling!", "Rendering approved storyboard shots with locked Style Bible & Anchors...");
+        renderStudio();
+        connectEventStream(studio.sessionId);
+        showToast("Greenlight approved — cameras rolling!");
+      } catch (err) {
+        showToast(`Greenlight error: ${err.message}`, true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "🎬 Greenlight & Roll Cameras"; }
+      }
+    }
+
+    async function conformTo1080p() {
+      if (!studio.runId) {
+        showToast("Load or generate a run before conforming to 1080p.", true);
+        return;
+      }
+      const btn = document.getElementById("btnConformHd");
+      if (btn) { btn.disabled = true; btn.textContent = "⚡ Conforming…"; }
+      const enableColorMatch = document.getElementById("edlColorMatchCheckbox")?.checked ?? true;
+      const filmGrain = parseFloat(document.getElementById("edlFilmGrainRange")?.value || "0") || 0;
+      showToast("Conforming kept EDL shots to 1080p Full HD & re-stitching master...");
+      try {
+        const res = await fetch("/api/pipeline/conform", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            run_id: studio.runId,
+            target_resolution: "1080p",
+            enable_color_match: enableColorMatch,
+            film_grain: filmGrain,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Conform failed");
+        if (data.session_id) {
+          studio.sessionId = data.session_id;
+          studio.isRunning = true;
+          localStorage.setItem("vidgen_active_session_id", data.session_id);
+          document.getElementById("stopBtn").classList.remove("hidden");
+          connectEventStream(data.session_id);
+        } else if (data.stitched_video_url || data.stitched_video) {
+          hydrateFromResult(data);
+          showToast("Conformed master to 1080p!");
+        }
+      } catch (err) {
+        showToast(`Conform error: ${err.message}`, true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "⚡ Conform to 1080p"; }
+      }
+    }
+
     // ======================== NLE TIMELINE & EDL ========================
     function renderStudio() {
+      renderGreenlightPanel();
       renderTimelineAndInspector();
       renderShotCards();
       renderEdlPanel();
@@ -1276,7 +1662,7 @@
     function updateResumeButtonVisibility() {
       const btn = document.getElementById("btnResumeRun");
       if (btn) {
-        const hasIncomplete = !studio.isRunning && studio.runId && studio.shots.some(s => s.status !== "completed" || !s.video_url);
+        const hasIncomplete = !studio.isRunning && !studio.awaitingGreenlight && studio.runId && studio.shots.some(s => s.status !== "completed" || !s.video_url);
         btn.classList.toggle("hidden", !hasIncomplete);
       }
       const delBtn = document.getElementById("btnDeleteActiveRun");
@@ -1324,6 +1710,7 @@
           trim_end_sec: Number(s.raw_duration_sec || 10.0),
           raw_duration_sec: Number(s.raw_duration_sec || 10.0),
           transition_out: idx === studio.shots.length - 1 ? "none" : "crossfade_80ms",
+          audio_offset_sec: 0.0,
           action: "KEEP",
           editor_note: "Full clip retained.",
         }));
@@ -1472,6 +1859,8 @@
 
     async function applyCurrentEdl() {
       if (!studio.edl.length) return;
+      const enableColorMatch = document.getElementById("edlColorMatchCheckbox")?.checked ?? true;
+      const filmGrain = parseFloat(document.getElementById("edlFilmGrainRange")?.value || "0") || 0;
       showToast("Re-stitching master via FFMPEG EDL (0s video-gen)...");
       try {
         const res = await fetch("/api/pipeline/edl/apply", {
@@ -1482,6 +1871,8 @@
             run_id: studio.runId,
             edl: studio.edl,
             shots: studio.shots,
+            enable_color_match: enableColorMatch,
+            film_grain: filmGrain,
           }),
         });
         const data = await res.json();
@@ -1709,6 +2100,11 @@
               </div>
             </div>
             <div class="flex items-center gap-1 flex-wrap">${stepPill(1, "Script")}${stepPill(2, "Prompt")}${stepPill(3, "Render")}${stepPill(4, "Rater")}</div>
+            ${(s.screen_direction || s.lighting_lens_note) ? `
+              <div class="flex items-center gap-1.5 flex-wrap">
+                ${s.screen_direction ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--primary)]/50 text-[var(--primary)] font-mono text-[10px] truncate max-w-[200px]" title="Screen Direction: ${escapeHtml(s.screen_direction)}">⇄ ${escapeHtml(s.screen_direction)}</span>` : ""}
+                ${s.lighting_lens_note ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)]/50 text-[var(--warning)] font-mono text-[10px] truncate max-w-[220px]" title="Lighting &amp; Lens: ${escapeHtml(s.lighting_lens_note)}">🎥 ${escapeHtml(s.lighting_lens_note)}</span>` : ""}
+              </div>` : ""}
             <div class="relative overflow-hidden rounded-lg">
               ${s.video_url ? `<video src="${escapeHtml(s.video_url)}" controls playsinline onclick="event.stopPropagation()" class="w-full aspect-video rounded-lg bg-black border border-[var(--card-border)] object-contain"></video>` : `<div class="w-full aspect-video rounded-lg bg-[var(--bg)] border border-dashed border-[var(--card-border)] flex items-center justify-center text-[var(--muted)]">${s.live_stage === "render" ? "Rendering via Omni Flash..." : "Queued for rendering"}</div>`}
               ${isRemaking ? `<div class="absolute inset-0 rounded-lg bg-black/55 backdrop-blur-[1px] flex flex-col items-center justify-center gap-1 pointer-events-none z-10"><span class="px-2.5 py-1 rounded-full bg-[var(--card)] border border-[var(--warning)] text-[var(--warning)] font-semibold text-xs">⟳ Remaking Shot #${s.shot_index}...</span><span class="text-[11px] text-white/80">Stage: ${escapeHtml(s.live_stage || "prompt")}</span></div>` : ""}
@@ -1723,6 +2119,17 @@
                 </div>
               ` : ""}
             </div>
+            ${(Array.isArray(s.takes) && s.takes.length > 0) ? `
+              <div onclick="event.stopPropagation()" class="flex items-center gap-1.5 flex-wrap rounded-lg bg-[var(--bg)] border border-[var(--card-border)] px-2 py-1.5">
+                <span class="text-[10px] font-semibold text-[var(--muted)] uppercase tracking-wider">Dailies:</span>
+                ${s.takes.map((tk, tIdx) => {
+                  const isActive = s.active_take_id === tk.take_id;
+                  const scoreStr = tk.quality_score != null ? ` (${Number(tk.quality_score).toFixed(2)})` : "";
+                  const srcTag = tk.source === "conform" ? " ⚡" : (tk.source === "remake" ? " ↻" : "");
+                  const label = `Take ${tIdx + 1}${scoreStr}${srcTag}${isActive ? " ★" : ""}`;
+                  return `<button type="button" onclick="event.stopPropagation(); selectShotTake(${s.shot_index}, '${escapeHtml(tk.take_id)}')" title="Resolution: ${escapeHtml(tk.resolution || "720p")} | Source: ${escapeHtml(tk.source || "auto")}" class="px-2 py-0.5 rounded-full border font-mono text-[10px] cursor-pointer transition ${isActive ? "bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-semibold" : "bg-[var(--card)] text-[var(--muted)] border-[var(--card-border)] hover:border-[var(--primary)] hover:text-[var(--fg)]"}">${escapeHtml(label)}</button>`;
+                }).join("")}
+              </div>` : ""}
             <div class="text-[var(--fg)]"><span class="text-[var(--muted)] font-medium">Screenwriting:</span> ${escapeHtml(s.screenwriting || s.prompt)}</div>
             <details onclick="event.stopPropagation()" class="rounded-lg border border-[var(--card-border)] bg-[var(--bg)] px-2.5 py-1.5">
               <summary class="cursor-pointer text-[var(--muted)] font-medium">Optimized Prompt (folded)</summary>
@@ -1737,10 +2144,68 @@
       }).join("");
     }
 
+    async function selectShotTake(shotIndex, takeId) {
+      if (!studio.runId) {
+        showToast("Run ID missing — cannot switch take.", true);
+        return;
+      }
+      const enableColorMatch = document.getElementById("edlColorMatchCheckbox")?.checked ?? true;
+      const filmGrain = parseFloat(document.getElementById("edlFilmGrainRange")?.value || "0") || 0;
+      showToast(`Switching Shot #${shotIndex} to ${takeId} & re-stitching master...`);
+      try {
+        const res = await fetch("/api/pipeline/shot/select_take", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            run_id: studio.runId,
+            shot_index: shotIndex,
+            take_id: takeId,
+            edl: studio.edl,
+            enable_color_match: enableColorMatch,
+            film_grain: filmGrain,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Select take failed");
+        if (Array.isArray(data.shots) && data.shots.length) {
+          hydrateFromResult({
+            shots: data.shots,
+            stitched_video_url: data.stitched_video_url || data.stitched_video,
+            final_duration: data.final_duration,
+          });
+        } else {
+          const sh = studio.shots.find(s => s.shot_index === shotIndex);
+          if (sh) {
+            sh.active_take_id = takeId;
+            const tk = (sh.takes || []).find(t => t.take_id === takeId);
+            if (tk && tk.video_url) {
+              const sep = tk.video_url.includes("?") ? "&" : "?";
+              sh.video_url = `${tk.video_url}${sep}v=${Date.now()}`;
+            }
+          }
+          const vidUrl = data.stitched_video_url || data.stitched_video;
+          if (vidUrl) setMasterVideo(vidUrl, data.final_duration);
+          renderStudio();
+        }
+        showToast(`Active take for Shot #${shotIndex} set to ${takeId}!`);
+      } catch (err) {
+        showToast(`Take switch failed: ${err.message}`, true);
+      }
+    }
+
     function toggleShotEventsOverlay(shotIndex) {
       studio.openShotEventOverlays = studio.openShotEventOverlays || {};
       studio.openShotEventOverlays[shotIndex] = !studio.openShotEventOverlays[shotIndex];
       renderShotCards();
+    }
+
+    function updateEdlAudioOffset(idx, val) {
+      const it = studio.edl[idx];
+      if (!it) return;
+      const num = parseFloat(val);
+      const clamped = Number.isFinite(num) ? Math.max(-1.5, Math.min(1.5, num)) : 0.0;
+      it.audio_offset_sec = Math.round(clamped * 10) / 10;
+      renderEdlPanel();
     }
 
     function renderEdlPanel() {
@@ -1750,12 +2215,16 @@
         return;
       }
       panel.innerHTML = studio.edl.map((it, i) => `
-        <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--card-border)] space-y-1">
+        <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--card-border)] space-y-1.5">
           <div class="flex justify-between font-mono">
             <span class="font-semibold">Pos #${i + 1} · Shot #${it.shot_index}</span>
             <span class="text-[var(--primary)]">${escapeHtml(it.action || "KEEP")}</span>
           </div>
           <div class="text-[var(--muted)] font-mono">${Number(it.trim_start_sec || 0).toFixed(1)}s → ${Number(it.trim_end_sec ?? it.raw_duration_sec).toFixed(1)}s · ${escapeHtml(it.transition_out)}</div>
+          <div class="flex items-center justify-between gap-2 pt-0.5" title="Negative = J-cut, Positive = L-cut">
+            <span class="text-[11px] text-[var(--muted)]">J/L-Cut Audio Offset (s)</span>
+            <input type="number" min="-1.5" max="1.5" step="0.1" value="${Number(it.audio_offset_sec || 0).toFixed(1)}" onchange="updateEdlAudioOffset(${i}, this.value)" title="Negative = J-cut, Positive = L-cut" class="w-16 rounded bg-[var(--bg)] border border-[var(--card-border)] px-1.5 py-0.5 text-right font-mono text-[11px] text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" />
+          </div>
           <div>${escapeHtml(it.editor_note || "")}</div>
         </div>`).join("");
     }
@@ -1913,10 +2382,13 @@
       landingGrid.innerHTML = studio.savedRuns.slice(0, 6).map((r, idx) => {
         const total = r.num_shots || (r.shots || []).length;
         const done = r.completed_shots != null ? r.completed_shots : (r.shots || []).filter(s => s.status === "completed").length;
-        const isPartial = r.status && r.status !== "completed";
-        const badge = isPartial
-          ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px] shrink-0">AUTOSAVED ${done}/${total}</span>`
-          : `<span class="text-[var(--primary)] font-semibold shrink-0">Open →</span>`;
+        const isAwaiting = r.status === "awaiting_approval";
+        const isPartial = r.status && r.status !== "completed" && !isAwaiting;
+        const badge = isAwaiting
+          ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px] shrink-0">GREENLIGHT</span>`
+          : (isPartial
+            ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px] shrink-0">AUTOSAVED ${done}/${total}</span>`
+            : `<span class="text-[var(--primary)] font-semibold shrink-0">Open →</span>`);
         return `
         <div role="button" tabindex="0" onclick="openSavedRun(${idx})" class="text-left p-3.5 rounded-xl bg-[var(--card)] border border-[var(--card-border)] hover:border-[var(--primary)] transition cursor-pointer flex items-center justify-between gap-2">
           <div class="min-w-0 flex-1">
@@ -1933,13 +2405,14 @@
       rightList.innerHTML = studio.savedRuns.map((r, idx) => {
         const total = r.num_shots || (r.shots || []).length;
         const done = r.completed_shots != null ? r.completed_shots : (r.shots || []).filter(s => s.status === "completed").length;
-        const isPartial = r.status && r.status !== "completed";
+        const isAwaiting = r.status === "awaiting_approval";
+        const isPartial = r.status && r.status !== "completed" && !isAwaiting;
         const isCurrent = studio.runId && studio.runId === r.run_id;
         return `
         <div onclick="openSavedRun(${idx})" class="p-2.5 rounded-lg bg-[var(--card)] border ${isCurrent ? "border-[var(--primary)]" : "border-[var(--card-border)]"} hover:border-[var(--primary)] cursor-pointer space-y-1">
           <div class="flex items-center justify-between gap-1.5">
             <span class="font-semibold truncate flex-1">${escapeHtml(r.original_intent || r.run_id)}</span>
-            ${isPartial ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px] shrink-0">${done}/${total}</span>` : ""}
+            ${isAwaiting ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px] shrink-0">GREENLIGHT</span>` : (isPartial ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px] shrink-0">${done}/${total}</span>` : "")}
             <button type="button" onclick="event.stopPropagation(); deleteSavedRun(${idx})" class="px-1.5 py-0.5 rounded border border-[var(--card-border)] bg-[var(--bg)] text-[var(--muted)] hover:border-[var(--error)] hover:text-[var(--error)] text-[11px] shrink-0 cursor-pointer" title="Delete project" aria-label="Delete project">🗑</button>
           </div>
           <div class="text-[var(--muted)]">${total} shots · ${escapeHtml(r.resolution || "720p")}</div>
@@ -1982,6 +2455,8 @@
           studio.stitchedVideoUrl = null;
           studio.selectedShotIndex = null;
           studio.directorReview = null;
+          studio.awaitingGreenlight = false;
+          studio.styleBible = "";
           localStorage.removeItem("vidgen_active_session_id");
           showLandingPage();
         }
@@ -1997,6 +2472,8 @@
       if (!r) return;
       studio.runId = r.run_id;
       studio.originalIntent = r.original_intent || "";
+      studio.styleBible = r.style_bible || "";
+      studio.awaitingGreenlight = r.status === "awaiting_approval";
       studio.edl = Array.isArray(r.edl) ? r.edl : [];
       studio.assetLibrary = Array.isArray(r.asset_library) ? r.asset_library : [];
       studio.selectedShotIndex = null;
@@ -2005,6 +2482,8 @@
       enterStudioView();
       hydrateFromResult({
         run_id: r.run_id,
+        status: r.status || "completed",
+        style_bible: r.style_bible || "",
         stitched_video_url: r.stitched_video_url || r.stitched_video_path,
         final_duration: r.final_duration || `${(r.shots || []).length * 10}s`,
         shots: r.shots || [],
@@ -2017,10 +2496,16 @@
         hydrateShotEventsFromLogs(r.trajectory_logs);
         renderShotCards();
       }
-      setStageProgress(r.status && r.status !== "completed" ? 3 : 5);
-      showToast(r.status && r.status !== "completed"
-        ? `Recovered autosaved checkpoint (${r.completed_shots || 0}/${r.num_shots || 0} shots) — click '▶ Resume Remaining' to finish!`
-        : `Loaded showcase run: ${studio.originalIntent.slice(0, 40)}`);
+      if (r.status === "awaiting_approval") {
+        setStageProgress(2);
+        setMasterPlaceholder("Pre-Vis Ready — Awaiting Greenlight", "Review Style Bible, Storyboard & Anchors above, then click 'Greenlight & Roll Cameras'.");
+        showToast("Loaded Pre-Vis checkpoint — review & click 'Greenlight & Roll Cameras'!");
+      } else {
+        setStageProgress(r.status && r.status !== "completed" ? 3 : 5);
+        showToast(r.status && r.status !== "completed"
+          ? `Recovered autosaved checkpoint (${r.completed_shots || 0}/${r.num_shots || 0} shots) — click '▶ Resume Remaining' to finish!`
+          : `Loaded showcase run: ${studio.originalIntent.slice(0, 40)}`);
+      }
     }
 
     // ======================== BENCHMARK PRESETS LOADOUT ========================
@@ -2177,13 +2662,17 @@
     }
 
     async function mixStudioSoundtrack() {
-      if (!studio.voiceoverAudioUrl && !studio.musicAudioUrl) {
-        showToast("Generate a Gemini 3.8 TTS voiceover or Lyria music track first.", true);
+      if (!studio.voiceoverAudioUrl && !studio.musicAudioUrl && !studio.stitchedVideoUrl) {
+        showToast("Generate a Gemini 3.8 TTS voiceover, Lyria music track, or master video first.", true);
         return;
       }
       const btn = document.getElementById("btnMixSoundtrack");
       if (btn) { btn.disabled = true; btn.textContent = "Mixing Audio into Master…"; }
-      showToast("Mixing soundtrack into master video via FFMPEG (0s video regen)...");
+      const dialogueGain = parseFloat(document.getElementById("mixDialogueGain")?.value ?? "1.0");
+      const ambienceGain = parseFloat(document.getElementById("mixAmbienceGain")?.value ?? "0.85");
+      const musicGain = parseFloat(document.getElementById("mixMusicGain")?.value ?? "0.35");
+      const normalizeLufs = document.getElementById("mixNormalizeLufs")?.checked ?? true;
+      showToast("Mixing 3-stem audio into master video via FFMPEG (0s video regen)...");
       try {
         const res = await fetch("/api/audio/mix", {
           method: "POST",
@@ -2194,6 +2683,10 @@
             stitched_video: studio.stitchedVideoUrl,
             voiceover_audio_url: studio.voiceoverAudioUrl,
             music_audio_url: studio.musicAudioUrl,
+            dialogue_gain: Number.isFinite(dialogueGain) ? dialogueGain : 1.0,
+            ambience_gain: Number.isFinite(ambienceGain) ? ambienceGain : 0.85,
+            music_gain: Number.isFinite(musicGain) ? musicGain : 0.35,
+            normalize_lufs: normalizeLufs,
             duck_music_under_vo: document.getElementById("duckMusicCheckbox")?.checked ?? true,
           }),
         });
