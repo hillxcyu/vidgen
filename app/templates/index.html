@@ -940,6 +940,72 @@
       return sh;
     }
 
+    function recordShotEvent(shotIndex, actor, text, source = "Auto") {
+      if (!shotIndex) return;
+      const sh = studio.shots.find(s => s.shot_index === Number(shotIndex));
+      if (!sh) return;
+      sh.events = Array.isArray(sh.events) ? sh.events : [];
+      const last = sh.events[sh.events.length - 1];
+      if (last && last.actor === actor && last.text === text && last.source === source) return;
+      sh.events.push({ actor, text, source });
+    }
+
+    function hydrateShotEventsFromLogs(logs) {
+      if (!Array.isArray(logs) || !logs.length) return;
+      let manualShotIdx = null;
+      logs.forEach(ev => {
+        const action = ev.action || "";
+        const d = ev.details || {};
+        if (action === "GENERATE_STORYBOARD") {
+          (d.scenes || []).forEach((sc, i) => {
+            const idx = sc.scene_number || i + 1;
+            recordShotEvent(idx, "Screenwriter", "drafted script", "Auto");
+            if (sc.mode_override) {
+              recordShotEvent(idx, "Director", `selected ${sc.mode_override} (${sc.duration_sec || 10}s)`, "Auto");
+            }
+          });
+        } else if (action === "PLAN_SHOT_ASSETS") {
+          (d.shot_assignments || []).forEach(a => {
+            const n = (a.asset_ids || []).length;
+            if (n > 0) recordShotEvent(a.scene_number, "AssetPlanner", `locked ${n} identity anchor(s)`, "Auto");
+          });
+        } else if (action === "REGENERATE_SHOT_START") {
+          manualShotIdx = d.shot_index || null;
+          const g = d.goal ? ` (${String(d.goal).slice(0, 44)})` : "";
+          recordShotEvent(manualShotIdx, "Director", `initiated remake${g}`, "Manual");
+        } else if (action === "OPTIMIZE_PROMPT") {
+          const idx = d.shot_index || ev.shot_index;
+          const src = manualShotIdx && Number(idx) === Number(manualShotIdx) ? "Manual" : "Auto";
+          recordShotEvent(idx, "PromptOptimizer", `optimized prompt (Attempt ${d.attempt || 1})`, src);
+        } else if (action === "AUDIT_PROMPT") {
+          const idx = d.shot_index || ev.shot_index;
+          const src = manualShotIdx && Number(idx) === Number(manualShotIdx) ? "Manual" : "Auto";
+          recordShotEvent(idx, "HealthChecker", `prompt ${String(d.verdict || "APPROVED").toLowerCase()}`, src);
+        } else if (action === "RENDER_CLIP") {
+          const idx = d.shot_index || ev.shot_index;
+          const src = manualShotIdx && Number(idx) === Number(manualShotIdx) ? "Manual" : "Auto";
+          recordShotEvent(idx, "OmniRenderer", `rendered ${d.mode || "reference"} (${d.resolution || "720p"})`, src);
+        } else if (action === "EVALUATE_QUALITY") {
+          const idx = d.shot_index || ev.shot_index;
+          const src = manualShotIdx && Number(idx) === Number(manualShotIdx) ? "Manual" : "Auto";
+          recordShotEvent(idx, "AutoRater", `scored ${Number(d.score || 0).toFixed(2)} (Attempt ${d.attempt || 1})`, src);
+        } else if (action === "UPSCALE_SHOT") {
+          recordShotEvent(d.shot_index || ev.shot_index, "OmniUpscaler", `upscaled to ${d.target_resolution || "720p"}`, "Auto");
+        } else if (action === "EDITOR_CUT_EDL") {
+          (d.edl || []).forEach(it => {
+            recordShotEvent(it.shot_index, "EditorAgent", `${it.action || "KEEP"} (${Number(it.trim_start_sec || 0).toFixed(1)}s–${Number(it.trim_end_sec ?? it.raw_duration_sec ?? 10).toFixed(1)}s)`, "Auto");
+          });
+        } else if (action === "DIRECTOR_FINAL_REVIEW") {
+          (d.recommendations || []).forEach(rec => {
+            if (rec.shot_index) recordShotEvent(rec.shot_index, "Director", `review: ${rec.action || "KEEP"}`, "Auto");
+          });
+        } else if (action === "COMPLETE_PIPELINE" && d.edited_shot_index) {
+          recordShotEvent(d.edited_shot_index, "Director", "remake completed & re-stitched", "Manual");
+          manualShotIdx = null;
+        }
+      });
+    }
+
     function handlePipelineEvent(ev) {
       appendTrajectoryLog(ev);
       const action = ev.action || "";
@@ -963,7 +1029,12 @@
         if (Array.isArray(d.shot_assignments)) {
           d.shot_assignments.forEach(a => {
             const sh = studio.shots.find(s => s.shot_index === a.scene_number);
-            if (sh) sh.asset_ids = a.asset_ids || [];
+            if (sh) {
+              sh.asset_ids = a.asset_ids || [];
+              if (sh.asset_ids.length) {
+                recordShotEvent(sh.shot_index, "AssetPlanner", `locked ${sh.asset_ids.length} identity anchor(s)`, "Auto");
+              }
+            }
           });
         }
         setMasterPlaceholder("Canonical Anchors Generated", `Nano Banana prepared ${studio.assetLibrary.length} identity-locked anchor(s).`);
@@ -977,37 +1048,59 @@
         if (Array.isArray(d.asset_library) && d.asset_library.length) {
           studio.assetLibrary = d.asset_library;
         }
-        studio.shots = scenes.map((sc, i) => ({
-          shot_index: sc.scene_number || i + 1,
-          screenwriting: `${sc.camera_angle || "medium"} shot: ${sc.description || ""}`,
-          prompt: `${sc.camera_angle || "medium"} shot: ${sc.description || ""}`,
-          spoken_dialogue: sc.spoken_dialogue || null,
-          evaluation_criteria: sc.evaluation_criteria || "",
-          mode_override: sc.mode_override || "reference",
-          mode_rationale: sc.mode_rationale || "",
-          duration_sec: sc.duration_sec || 10,
-          asset_ids: Array.isArray(sc.asset_ids) ? sc.asset_ids : [],
-          raw_duration_sec: Number(sc.duration_sec || 10.0),
-          video_url: null,
-          quality_score: null,
-          rater_comments: [],
-          live_stage: "script",
-          status: "storyboarded",
-        }));
+        studio.shots = scenes.map((sc, i) => {
+          const sIdx = sc.scene_number || i + 1;
+          const initEvents = [
+            { actor: "Screenwriter", text: "drafted script", source: "Auto" },
+            { actor: "Director", text: `selected ${sc.mode_override || "reference"} (${sc.duration_sec || 10}s)`, source: "Auto" },
+          ];
+          return {
+            shot_index: sIdx,
+            screenwriting: `${sc.camera_angle || "medium"} shot: ${sc.description || ""}`,
+            prompt: `${sc.camera_angle || "medium"} shot: ${sc.description || ""}`,
+            spoken_dialogue: sc.spoken_dialogue || null,
+            evaluation_criteria: sc.evaluation_criteria || "",
+            mode_override: sc.mode_override || "reference",
+            mode_rationale: sc.mode_rationale || "",
+            duration_sec: sc.duration_sec || 10,
+            asset_ids: Array.isArray(sc.asset_ids) ? sc.asset_ids : [],
+            raw_duration_sec: Number(sc.duration_sec || 10.0),
+            video_url: null,
+            quality_score: null,
+            rater_comments: [],
+            events: initEvents,
+            is_remaking: false,
+            live_stage: "script",
+            status: "storyboarded",
+          };
+        });
         setMasterPlaceholder("Auto-Director Storyboard Ready", `Generating ${studio.shots.length} shots with identity-locked anchors...`);
         renderStudio();
+      } else if (action === "REGENERATE_SHOT_START") {
+        const sh = ensureShotCard(d.shot_index || 1);
+        sh.is_remaking = true;
+        sh.live_stage = "prompt";
+        const g = d.goal ? ` (${String(d.goal).slice(0, 44)})` : "";
+        recordShotEvent(sh.shot_index, "Director", `initiated remake${g}`, "Manual");
+        renderShotCards();
       } else if (action === "OPTIMIZE_PROMPT") {
         setStageProgress(3);
         const sh = ensureShotCard(d.shot_index || 1);
         sh.prompt = d.optimized_prompt || sh.prompt;
         if (d.effective_mode) sh.mode_override = d.effective_mode;
         sh.live_stage = "prompt";
+        recordShotEvent(sh.shot_index, "PromptOptimizer", `optimized prompt (Attempt ${d.attempt || 1})`, sh.is_remaking ? "Manual" : "Auto");
+        renderShotCards();
+      } else if (action === "AUDIT_PROMPT") {
+        const sh = ensureShotCard(d.shot_index || 1);
+        recordShotEvent(sh.shot_index, "HealthChecker", `prompt ${String(d.verdict || "APPROVED").toLowerCase()}`, sh.is_remaking ? "Manual" : "Auto");
         renderShotCards();
       } else if (action === "RENDER_CLIP") {
         setStageProgress(3);
         const sh = ensureShotCard(d.shot_index || 1);
         if (d.mode) sh.mode_override = d.mode;
         sh.live_stage = "render";
+        recordShotEvent(sh.shot_index, "OmniRenderer", `rendering ${d.mode || sh.mode_override || "reference"} (${d.resolution || "720p"})`, sh.is_remaking ? "Manual" : "Auto");
         setMasterPlaceholder(`Rendering Shot #${sh.shot_index}...`, `Mode: ${sh.mode_override} · ${d.resolution || "720p"}`);
         renderShotCards();
       } else if (action === "EVALUATE_QUALITY") {
@@ -1019,10 +1112,20 @@
         sh.status = "completed";
         sh.rater_comments = sh.rater_comments || [];
         sh.rater_comments.push(`Attempt ${d.attempt || 1} (${Number(d.score || 0).toFixed(2)}): ${d.feedback || "Evaluated"}`);
+        recordShotEvent(sh.shot_index, "AutoRater", `scored ${Number(d.score || 0).toFixed(2)} (Attempt ${d.attempt || 1})`, sh.is_remaking ? "Manual" : "Auto");
+        renderShotCards();
+      } else if (action === "UPSCALE_SHOT") {
+        const sh = ensureShotCard(d.shot_index || 1);
+        recordShotEvent(sh.shot_index, "OmniUpscaler", `upscaled to ${d.target_resolution || "720p"}`, sh.is_remaking ? "Manual" : "Auto");
         renderShotCards();
       } else if (action === "EDITOR_CUT_EDL") {
         setStageProgress(4);
-        if (Array.isArray(d.edl)) studio.edl = d.edl;
+        if (Array.isArray(d.edl)) {
+          studio.edl = d.edl;
+          d.edl.forEach(it => {
+            recordShotEvent(it.shot_index, "EditorAgent", `${it.action || "KEEP"} (${Number(it.trim_start_sec || 0).toFixed(1)}s–${Number(it.trim_end_sec ?? it.raw_duration_sec ?? 10).toFixed(1)}s)`, "Auto");
+          });
+        }
         setMasterPlaceholder("EditorAgent Cutting EDL...", d.summary || "Trimming artifacts & aligning seams.");
         renderStudio();
       } else if (action === "MIX_SOUNDTRACK") {
@@ -1040,19 +1143,34 @@
       } else if (action === "DIRECTOR_FINAL_REVIEW") {
         setStageProgress(5);
         studio.directorReview = d;
+        (d.recommendations || []).forEach(rec => {
+          if (rec.shot_index) recordShotEvent(rec.shot_index, "Director", `review: ${rec.action || "KEEP"}`, "Auto");
+        });
         switchRightTab("review");
         renderDirectorReview();
+        renderShotCards();
       } else if (action === "COMPLETE_PIPELINE") {
         studio.isRunning = false;
         localStorage.removeItem("vidgen_active_session_id");
         document.getElementById("stopBtn").classList.add("hidden");
         if (studio.eventSource) studio.eventSource.close();
+        if (d.edited_shot_index) {
+          recordShotEvent(d.edited_shot_index, "Director", "remake completed & re-stitched", "Manual");
+        }
+        studio.shots.forEach(s => { s.is_remaking = false; });
         hydrateFromResult(d);
         setStageProgress(5);
         showToast("Production complete! Review Director notes or adjust EDL trims.");
         loadSavedRuns();
       } else if (action === "PIPELINE_FAILED" || action === "PIPELINE_STOPPED" || action === "PIPELINE_INTERRUPTED") {
         studio.isRunning = false;
+        studio.shots.forEach(s => {
+          if (s.is_remaking) {
+            recordShotEvent(s.shot_index, "Director", `remake ${action === "PIPELINE_FAILED" ? "failed" : "stopped"}`, "Manual");
+            s.is_remaking = false;
+          }
+        });
+        renderShotCards();
         localStorage.removeItem("vidgen_active_session_id");
         document.getElementById("stopBtn").classList.add("hidden");
         if (studio.eventSource) studio.eventSource.close();
@@ -1083,6 +1201,8 @@
             video_url: s.video_url || s.video_path || prev?.video_url || null,
             quality_score: s.quality_score ?? prev?.quality_score ?? null,
             rater_comments: prev?.rater_comments || [],
+            events: Array.isArray(s.events) && s.events.length ? s.events : (prev?.events || []),
+            is_remaking: false,
             live_stage: "rater",
             status: s.status || "completed",
           };
@@ -1559,24 +1679,39 @@
         const raterHtml = (s.rater_comments && s.rater_comments.length)
           ? s.rater_comments.map(c => `<div class="text-[var(--muted)]">• ${escapeHtml(c)}</div>`).join("")
           : (s.quality_score != null ? `<div class="text-[var(--muted)]">Score: ${Number(s.quality_score).toFixed(2)}</div>` : `<div class="text-[var(--muted)]">Pending AVU audit...</div>`);
+        const isRemaking = Boolean(s.is_remaking);
+        const eventsList = Array.isArray(s.events) ? s.events : [];
+        const eventsHtml = eventsList.length
+          ? eventsList.map(ev => {
+              const isManual = ev.source === "Manual";
+              const tagCls = isManual
+                ? "text-[var(--warning)] border-[var(--warning)]/60"
+                : "text-[var(--primary)] border-[var(--primary)]/40";
+              return `<div class="flex items-start justify-between gap-2 leading-snug"><span class="text-[var(--fg)]"><span class="font-semibold text-[var(--muted)]">${escapeHtml(ev.actor)}:</span> ${escapeHtml(ev.text)}</span><span class="px-1 py-0 rounded border font-mono text-[10px] shrink-0 ${tagCls}">[${escapeHtml(ev.source || "Auto")}]</span></div>`;
+            }).join("")
+          : `<div class="text-[var(--muted)]">No shot events recorded yet.</div>`;
 
         return `
-          <article onclick="selectShot(${s.shot_index}, true)" class="rounded-xl border border-[var(--card-border)] bg-[var(--card)] p-3 flex flex-col gap-2 text-xs cursor-pointer transition ${isSelected ? "clip-selected" : "hover:border-[var(--primary)]/60"}">
+          <article onclick="selectShot(${s.shot_index}, true)" class="rounded-xl border bg-[var(--card)] p-3 flex flex-col gap-2 text-xs cursor-pointer transition relative ${isRemaking ? "opacity-55 grayscale-[60%] border-[var(--warning)]/70" : (isSelected ? "clip-selected border-[var(--primary)]" : "border-[var(--card-border)] hover:border-[var(--primary)]/60")}">
             <div class="flex items-center justify-between gap-1.5 flex-wrap">
               <div class="flex items-center gap-1.5">
                 <span class="font-semibold">Shot #${s.shot_index}</span>
+                ${isRemaking ? `<span class="px-1.5 py-0.5 rounded bg-[var(--warning)]/20 border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px] animate-pulse">⟳ Remaking...</span>` : ""}
                 <span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--card-border)] text-[var(--fg)] font-mono">${Math.round(Number(s.duration_sec || s.raw_duration_sec || 10))}s</span>
                 <span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--primary)] text-[var(--primary)] font-mono">${escapeHtml(s.mode_override || "reference")}</span>
                 ${s.quality_score != null ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--success)] text-[var(--success)] font-mono">${Number(s.quality_score).toFixed(2)}</span>` : ""}
                 ${usedCount > 0 ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--card-border)] text-[var(--muted)] font-mono">Assets: ${usedCount}</span>` : ""}
               </div>
               <div class="flex items-center gap-1" onclick="event.stopPropagation()">
-                <button type="button" onclick="extendShot(${s.shot_index}, 4.0)" class="px-2 py-0.5 rounded border border-[var(--warning)]/70 text-[var(--warning)] cursor-pointer">+4s</button>
-                <button type="button" onclick="openShotEditModal(${s.shot_index})" class="px-2 py-0.5 rounded border border-[var(--card-border)] hover:border-[var(--primary)] cursor-pointer">Remake</button>
+                <button type="button" ${isRemaking ? "disabled" : ""} onclick="extendShot(${s.shot_index}, 4.0)" class="px-2 py-0.5 rounded border border-[var(--warning)]/70 text-[var(--warning)] ${isRemaking ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}">+4s</button>
+                <button type="button" ${isRemaking ? "disabled" : ""} onclick="openShotEditModal(${s.shot_index})" class="px-2 py-0.5 rounded border border-[var(--card-border)] ${isRemaking ? "opacity-40 cursor-not-allowed" : "hover:border-[var(--primary)] cursor-pointer"}">${isRemaking ? "Remaking..." : "Remake"}</button>
               </div>
             </div>
             <div class="flex items-center gap-1 flex-wrap">${stepPill(1, "Script")}${stepPill(2, "Prompt")}${stepPill(3, "Render")}${stepPill(4, "Rater")}</div>
-            ${s.video_url ? `<video src="${escapeHtml(s.video_url)}" controls playsinline onclick="event.stopPropagation()" class="w-full aspect-video rounded-lg bg-black border border-[var(--card-border)] object-contain"></video>` : `<div class="w-full aspect-video rounded-lg bg-[var(--bg)] border border-dashed border-[var(--card-border)] flex items-center justify-center text-[var(--muted)]">${s.live_stage === "render" ? "Rendering via Omni Flash..." : "Queued for rendering"}</div>`}
+            <div class="relative">
+              ${s.video_url ? `<video src="${escapeHtml(s.video_url)}" controls playsinline onclick="event.stopPropagation()" class="w-full aspect-video rounded-lg bg-black border border-[var(--card-border)] object-contain"></video>` : `<div class="w-full aspect-video rounded-lg bg-[var(--bg)] border border-dashed border-[var(--card-border)] flex items-center justify-center text-[var(--muted)]">${s.live_stage === "render" ? "Rendering via Omni Flash..." : "Queued for rendering"}</div>`}
+              ${isRemaking ? `<div class="absolute inset-0 rounded-lg bg-black/55 backdrop-blur-[1px] flex flex-col items-center justify-center gap-1 pointer-events-none"><span class="px-2.5 py-1 rounded-full bg-[var(--card)] border border-[var(--warning)] text-[var(--warning)] font-semibold text-xs">⟳ Remaking Shot #${s.shot_index}...</span><span class="text-[11px] text-white/80">Stage: ${escapeHtml(s.live_stage || "prompt")}</span></div>` : ""}
+            </div>
             <div class="text-[var(--fg)]"><span class="text-[var(--muted)] font-medium">Screenwriting:</span> ${escapeHtml(s.screenwriting || s.prompt)}</div>
             <details onclick="event.stopPropagation()" class="rounded-lg border border-[var(--card-border)] bg-[var(--bg)] px-2.5 py-1.5">
               <summary class="cursor-pointer text-[var(--muted)] font-medium">Optimized Prompt (folded)</summary>
@@ -1586,6 +1721,13 @@
             <div class="rounded-lg bg-[var(--bg)] border border-[var(--card-border)] p-2 space-y-0.5">
               <div class="font-semibold text-[var(--success)]">Auto-Rater</div>
               ${raterHtml}
+            </div>
+            <div onclick="event.stopPropagation()" class="rounded-lg bg-[var(--bg)] border-l-2 border-l-[var(--primary)] border border-[var(--card-border)] p-2 space-y-1">
+              <div class="flex items-center justify-between">
+                <span class="font-semibold text-[var(--primary)] text-[11px] uppercase tracking-wider">Shot Events</span>
+                <span class="text-[10px] font-mono text-[var(--muted)]">${eventsList.length}</span>
+              </div>
+              <div class="max-h-28 overflow-y-auto space-y-1 pr-0.5 text-[11px]">${eventsHtml}</div>
             </div>
           </article>`;
       }).join("");
@@ -1636,6 +1778,14 @@
 
       studio.isRunning = true;
       document.getElementById("stopBtn").classList.remove("hidden");
+      const targetShot = studio.shots.find(s => s.shot_index === shotIndex);
+      if (targetShot) {
+        targetShot.is_remaking = true;
+        targetShot.live_stage = "prompt";
+        const g = goal ? ` (${goal.slice(0, 44)})` : "";
+        recordShotEvent(shotIndex, "Director", `initiated remake${g}`, "Manual");
+        renderShotCards();
+      }
       showToast(`Launching Goal-Driven Remake Loop on Shot #${shotIndex} (Budget: ${maxAttempts})...`);
 
       try {
@@ -1669,6 +1819,11 @@
         connectEventStream(data.session_id);
       } catch (err) {
         studio.isRunning = false;
+        if (targetShot) {
+          targetShot.is_remaking = false;
+          recordShotEvent(shotIndex, "Director", `remake error: ${String(err.message || err).slice(0, 40)}`, "Manual");
+          renderShotCards();
+        }
         document.getElementById("stopBtn").classList.add("hidden");
         showToast(`Remake error: ${err.message}`, true);
       }
@@ -1848,6 +2003,10 @@
         master_quality_report: r.master_quality_report || null,
         director_review_report: r.director_review_report || null,
       });
+      if (Array.isArray(r.trajectory_logs) && r.trajectory_logs.length) {
+        hydrateShotEventsFromLogs(r.trajectory_logs);
+        renderShotCards();
+      }
       setStageProgress(r.status && r.status !== "completed" ? 3 : 5);
       showToast(r.status && r.status !== "completed"
         ? `Recovered autosaved checkpoint (${r.completed_shots || 0}/${r.num_shots || 0} shots) — click '▶ Resume Remaining' to finish!`
