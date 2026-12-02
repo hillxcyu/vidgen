@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import re
+import time
 import asyncio
 import concurrent.futures
 from typing import Optional, Dict, Any, List, Tuple, Callable
@@ -14,7 +15,7 @@ from google.adk.sessions import InMemorySessionService
 from pydantic import BaseModel, Field
 
 from app.config import Config, get_genai_client
-from app.state import PipelineState, VideoShot, StoryboardEntry
+from app.state import PipelineState, VideoShot, StoryboardEntry, ShotTake
 from app.tools.video_parser import (
     extract_last_frame,
     extract_keyframes,
@@ -555,6 +556,8 @@ async def optimize_prompt(
     is_i2v_shot: bool = False,
     detected_issues: Optional[List[str]] = None,
     style_bible: Optional[str] = None,
+    screen_direction: Optional[str] = None,
+    lighting_lens_note: Optional[str] = None,
     session_service: Optional[InMemorySessionService] = None,
     session_id: Optional[str] = None,
     client: Optional[genai.Client] = None
@@ -594,9 +597,19 @@ async def optimize_prompt(
         "NEVER drift into live-action photorealism or 3D CGI if the Style Bible specifies 2D cel animation/illustration (or vice versa)."
         if style_bible and str(style_bible).strip() else ""
     )
+    blocking_context = (
+        f"\nSCRIPT SUPERVISOR 180-DEGREE EYELINE & SCREEN DIRECTION (MANDATORY): '{screen_direction.strip()}'. "
+        "Maintain strict 180-degree rule blocking: preserve the exact left/right movement direction, camera-side orientation, and eyeline vector across the cut."
+        if screen_direction and str(screen_direction).strip() else ""
+    )
+    lighting_lens_context = (
+        f"\nLIGHTING & LENS CONTINUITY NOTE (MANDATORY): '{lighting_lens_note.strip()}'. "
+        "Keep exact key-light direction, color temperature, focal length, and depth-of-field look consistent."
+        if lighting_lens_note and str(lighting_lens_note).strip() else ""
+    )
 
     full_prompt = (
-        f"Raw Shot Description: '{raw_prompt}'.{style_context}{feedback_context}{remedy_context}{transcript_context}{extend_context}{i2v_context}{r2v_context}\n"
+        f"Raw Shot Description: '{raw_prompt}'.{style_context}{blocking_context}{lighting_lens_context}{feedback_context}{remedy_context}{transcript_context}{extend_context}{i2v_context}{r2v_context}\n"
         "Generate an enhanced, highly-detailed cinematic prompt optimized for Gemini Omni Flash video generation. "
         "Keep it concise, under 75 words, focusing on the locked visual style, lighting, continuous camera motion, visual clarity, and object persistence. "
         "Include 'The camera movement itself is completely silent.' and ensure full edge-to-edge framing with zero letterbox bars. "
@@ -1312,7 +1325,11 @@ async def run_pre_production_async(
                     "Return ONLY a JSON object with keys:\n"
                     "- 'style_bible' (str): A concise 1-2 sentence LOCKED visual style directive capturing the exact visual medium/art style (e.g., '1980s Japanese cel sakuga 2D animation with hand-inked outlines, painted gouache backgrounds, and 35mm cel grain' or '35mm anamorphic live-action cinema'), color palette, lighting mood, and texture that MUST apply identically to EVERY shot.\n"
                     "- 'scenes' (list of 1 to 8 objects), where each scene has keys: "
-                    f"'scene_number' (int 1 to N), 'duration_sec' (int 4 to 15), 'description' (str — explicitly preserving the style_bible medium/aesthetic), 'camera_angle' (str), 'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
+                    f"'scene_number' (int 1 to N), 'duration_sec' (int 4 to 15), 'description' (str — explicitly preserving the style_bible medium/aesthetic), 'camera_angle' (str), "
+                    "'screen_direction' (str — 180-degree rule / eyeline & travel blocking, e.g. 'moving left-to-right, facing camera-right'), "
+                    "'lighting_lens_note' (str — e.g. 'warm golden backlight from frame-left, 35mm shallow DOF'), "
+                    "'location_id' (str — snake_case recurring location slug, e.g. 'rainy_rooftop'), "
+                    f"'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
                 )
             else:
                 sb_header = (
@@ -1322,13 +1339,18 @@ async def run_pre_production_async(
                     "Return ONLY a JSON object with keys:\n"
                     "- 'style_bible' (str): A concise 1-2 sentence LOCKED visual style directive capturing the exact visual medium/art style, color palette, lighting mood, and texture that MUST apply identically to EVERY shot.\n"
                     f"- 'scenes' (list of {state.num_shots} objects), where each scene has keys: "
-                    f"'scene_number' (int 1 to N), 'duration_sec' (int 4 to 15, default {int(state.duration or 10)}), 'description' (str — explicitly preserving the style_bible medium/aesthetic), 'camera_angle' (str), 'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
+                    f"'scene_number' (int 1 to N), 'duration_sec' (int 4 to 15, default {int(state.duration or 10)}), 'description' (str — explicitly preserving the style_bible medium/aesthetic), 'camera_angle' (str), "
+                    "'screen_direction' (str — 180-degree rule / eyeline & travel blocking, e.g. 'moving left-to-right, facing camera-right'), "
+                    "'lighting_lens_note' (str — e.g. 'warm golden backlight from frame-left, 35mm shallow DOF'), "
+                    "'location_id' (str — snake_case recurring location slug, e.g. 'rainy_rooftop'), "
+                    f"'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
                 )
 
             storyboard_prompt = (
                 f"{sb_header}"
                 f"SCREENPLAY:\n{screenplay_text}{transcript_ctx}{extend_mode_ctx}{hybrid_mode_ctx}{r2v_anchor_ctx}{pacing_ctx}\n\n"
                 "CRITICAL STYLE BIBLE RULE: Extract the project's exact visual style, medium, rendering technique, and palette into 'style_bible' and maintain it consistently across EVERY scene (not just Scene 1).\n"
+                "CRITICAL SCRIPT SUPERVISOR RULE: Enforce 180-degree rule / eyeline continuity in 'screen_direction', consistent 'lighting_lens_note' per setting, and identical snake_case 'location_id' slugs whenever multiple scenes share the same physical location.\n"
                 "CRITICAL TRANSCRIPT SEGMENTATION RULE: If a Voice Transcript is provided, split it chronologically across the scenes so spoken lines finish cleanly inside each shot's duration.\n"
                 f"{sb_return_line}"
             )
@@ -1384,6 +1406,16 @@ async def run_pre_production_async(
                 except (TypeError, ValueError):
                     raw_dur_val = int(state.duration or 10)
                 clamped_dur = max(4, min(15, raw_dur_val))
+                raw_sd = item.get("screen_direction")
+                screen_direction = str(raw_sd).strip() if isinstance(raw_sd, str) and raw_sd.strip() else None
+                raw_ll = item.get("lighting_lens_note")
+                lighting_lens_note = str(raw_ll).strip() if isinstance(raw_ll, str) and raw_ll.strip() else None
+                raw_loc = item.get("location_id")
+                location_id = (
+                    re.sub(r"[^a-z0-9_]+", "_", str(raw_loc).strip().lower()).strip("_") or None
+                    if isinstance(raw_loc, str) and raw_loc.strip()
+                    else None
+                )
                 parsed_entries.append(
                     StoryboardEntry(
                         scene_number=idx + 1,
@@ -1397,6 +1429,9 @@ async def run_pre_production_async(
                         mode_override=valid_override,
                         mode_rationale=item.get("mode_rationale"),
                         duration_sec=clamped_dur,
+                        screen_direction=screen_direction,
+                        lighting_lens_note=lighting_lens_note,
+                        location_id=location_id,
                     )
                 )
             state.storyboard = parsed_entries
@@ -1508,6 +1543,9 @@ async def run_pre_production_async(
             mode_rationale=sb.mode_rationale,
             duration_sec=max(4, min(15, int(sb.duration_sec or state.duration or 10))),
             raw_duration_sec=float(max(4, min(15, int(sb.duration_sec or state.duration or 10)))),
+            screen_direction=sb.screen_direction,
+            lighting_lens_note=sb.lighting_lens_note,
+            location_id=sb.location_id,
             asset_ids=list(sb.asset_ids or []),
         )
         for idx, sb in enumerate(state.storyboard)
@@ -1631,6 +1669,28 @@ async def _execute_single_shot(
     best_video_bytes: Optional[bytes] = None
     best_prompt: str = shot.prompt
     best_eval_result: Optional[Dict[str, Any]] = None
+    best_take_id: Optional[str] = None
+
+    def _append_shot_take(attempt_num: int, take_bytes: bytes, take_prompt: str, take_score: float) -> str:
+        next_n = len(shot.takes) + 1
+        t_id = f"take_{next_n}"
+        t_path = os.path.join(output_dir, f"shot_{shot.shot_index}_take_{next_n}.mp4")
+        with open(t_path, "wb") as tfp:
+            tfp.write(take_bytes)
+        shot.takes.append(
+            ShotTake(
+                take_id=t_id,
+                attempt=attempt_num,
+                video_path=t_path,
+                video_url=f"/output/{os.path.basename(t_path)}",
+                quality_score=round(float(take_score), 3),
+                prompt=take_prompt,
+                resolution=render_resolution,
+                source="remake" if shot.edit_goal else "auto",
+                created_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+        )
+        return t_id
 
     for attempt in range(max_attempts):
         if is_stopped and is_stopped():
@@ -1648,6 +1708,8 @@ async def _execute_single_shot(
             is_i2v_shot=is_i2v_shot,
             detected_issues=detected_issues,
             style_bible=state.style_bible,
+            screen_direction=shot.screen_direction,
+            lighting_lens_note=shot.lighting_lens_note,
             client=client,
         )
         state.log_event(
@@ -1828,11 +1890,14 @@ async def _execute_single_shot(
                 })
             if locked_to_ref:
                 penalized_score = 0.35
-                if penalized_score > best_score:
-                    best_score = penalized_score
-                    best_video_bytes = video_bytes
-                    best_prompt = optimized_shot_prompt
                 if attempt < max_attempts - 1:
+                    t_id = _append_shot_take(attempt + 1, video_bytes, optimized_shot_prompt, penalized_score)
+                    if penalized_score > best_score or best_take_id is None:
+                        best_score = penalized_score
+                        best_video_bytes = video_bytes
+                        best_prompt = optimized_shot_prompt
+                        best_take_id = t_id
+                        shot.active_take_id = best_take_id
                     feedback = (
                         f"Frame 0 echoed the white-background reference image (MAE={r2v_f0_mae:.2f}). "
                         "Open immediately inside the full target environment with dynamic camera framing—no studio white backdrop."
@@ -1870,11 +1935,14 @@ async def _execute_single_shot(
                     })
                 if has_jump_cut:
                     penalized_score = 0.40
-                    if penalized_score > best_score:
-                        best_score = penalized_score
-                        best_video_bytes = video_bytes
-                        best_prompt = optimized_shot_prompt
                     if attempt < max_attempts - 1:
+                        t_id = _append_shot_take(attempt + 1, video_bytes, optimized_shot_prompt, penalized_score)
+                        if penalized_score > best_score or best_take_id is None:
+                            best_score = penalized_score
+                            best_video_bytes = video_bytes
+                            best_prompt = optimized_shot_prompt
+                            best_take_id = t_id
+                            shot.active_take_id = best_take_id
                         feedback = (
                             f"Hard jump-cut detected at extension boundary (peak MAE={peak_mae:.1f}). "
                             "Continue seamlessly from the exact ending frame and environment in a single continuous camera take with zero scene cuts."
@@ -1896,12 +1964,15 @@ async def _execute_single_shot(
             client=rater_client,
         )
         score = float(eval_result.get("score", 0.9))
+        take_id = _append_shot_take(attempt + 1, video_bytes, optimized_shot_prompt, score)
 
-        if score > best_score:
+        if score > best_score or best_take_id is None:
             best_score = score
             best_video_bytes = video_bytes
             best_prompt = optimized_shot_prompt
             best_eval_result = eval_result
+            best_take_id = take_id
+            shot.active_take_id = best_take_id
 
         eval_log_details = {
             "shot_index": shot.shot_index,
@@ -1921,6 +1992,8 @@ async def _execute_single_shot(
             "feedback": eval_result.get("feedback", "Good visual quality"),
             "verdict": eval_result.get("verdict", "PASSED"),
             "deterministic_telemetry": eval_result.get("deterministic_telemetry", {}),
+            "takes": [t.model_dump() for t in shot.takes],
+            "active_take_id": shot.active_take_id,
         }
         state.log_event(
             agent="QualityRaterAgent",
@@ -1950,6 +2023,7 @@ async def _execute_single_shot(
             f.write(best_video_bytes)
         shot.video_path = clip_filename
         shot.prompt = best_prompt
+        shot.active_take_id = best_take_id
         shot.quality_score = round(best_score, 3) if best_score >= 0 else None
         shot.status = "completed"
         if best_eval_result is not None:
@@ -2740,4 +2814,177 @@ async def extend_single_shot_async(
             [it.model_dump() for it in state.edl],
             stitched_path,
         )
+    return state
+
+
+async def conform_edl_shots_to_hd_async(
+    state: PipelineState,
+    output_dir: str,
+    target_resolution: str = "1080p",
+    client: Optional[genai.Client] = None,
+    event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    is_stopped: Optional[Callable[[], bool]] = None,
+) -> PipelineState:
+    """Offline -> Online Conform: Upscales kept EDL shots (or all completed shots) to HD and re-stitches master."""
+    if client is None:
+        client = get_genai_client()
+    os.makedirs(output_dir, exist_ok=True)
+
+    tgt_res = str(target_resolution or "1080p").strip().lower()
+    shots_by_idx = {s.shot_index: s for s in state.shots}
+
+    if state.edl:
+        kept_edl = sorted(
+            [
+                it
+                for it in state.edl
+                if (it.action or "KEEP").strip().upper() not in ("DROP", "REMOVE", "SKIP", "OMIT")
+            ],
+            key=lambda x: x.order,
+        )
+        target_shots: List[VideoShot] = []
+        seen_idx = set()
+        for it in kept_edl:
+            sh = shots_by_idx.get(it.shot_index)
+            if sh and sh.shot_index not in seen_idx:
+                seen_idx.add(sh.shot_index)
+                target_shots.append(sh)
+    else:
+        kept_edl = []
+        target_shots = [
+            s
+            for s in state.shots
+            if s.status == "completed" and s.video_path and os.path.exists(s.video_path)
+        ]
+
+    for shot in target_shots:
+        if is_stopped and is_stopped():
+            break
+
+        active_take = None
+        if shot.active_take_id and shot.takes:
+            active_take = next((t for t in shot.takes if t.take_id == shot.active_take_id), None)
+
+        src_path = (
+            active_take.video_path
+            if (active_take and active_take.video_path and os.path.exists(active_take.video_path))
+            else shot.video_path
+        )
+        if not src_path or not os.path.exists(src_path) or os.path.getsize(src_path) == 0:
+            continue
+
+        src_res = str(
+            (active_take.resolution if active_take and active_take.resolution else None)
+            or (state.draft_resolution if state.draft_mode else state.resolution)
+            or "720p"
+        ).strip().lower()
+        if src_res == tgt_res:
+            continue
+
+        with open(src_path, "rb") as fp:
+            src_bytes = fp.read()
+
+        up_bytes = await asyncio.to_thread(
+            upscale_omni_clip,
+            video_bytes_or_b64=src_bytes,
+            target_resolution=tgt_res,
+            source_resolution=src_res,
+            client=client,
+        )
+
+        next_n = len(shot.takes) + 1
+        take_id = f"take_{next_n}"
+        take_path = os.path.join(output_dir, f"shot_{shot.shot_index}_take_{next_n}.mp4")
+        with open(take_path, "wb") as tfp:
+            tfp.write(up_bytes)
+
+        next_attempt = (shot.takes[-1].attempt + 1) if shot.takes else 1
+        conform_take = ShotTake(
+            take_id=take_id,
+            attempt=next_attempt,
+            video_path=take_path,
+            video_url=f"/output/{os.path.basename(take_path)}",
+            quality_score=shot.quality_score,
+            prompt=shot.prompt,
+            resolution=tgt_res,
+            source="conform",
+            created_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        shot.takes.append(conform_take)
+        shot.active_take_id = take_id
+        shot.video_path = take_path
+        new_dur = _video_stream_duration(take_path)
+        if new_dur > 0.5:
+            shot.raw_duration_sec = round(new_dur, 2)
+
+        conform_details = {
+            "shot_index": shot.shot_index,
+            "take_id": take_id,
+            "source_resolution": src_res,
+            "target_resolution": tgt_res,
+            "video_path": conform_take.video_url,
+            "active_take_id": shot.active_take_id,
+        }
+        state.log_event(agent="GeminiOmniUpscaler", action="CONFORM_SHOT_HD", details=conform_details)
+        if event_callback:
+            event_callback({
+                "stage": "completion",
+                "agent": "GeminiOmniUpscaler",
+                "action": "CONFORM_SHOT_HD",
+                "shot_index": shot.shot_index,
+                "details": conform_details,
+                "state": state.model_dump(),
+            })
+
+    if is_stopped and is_stopped():
+        return state
+
+    clip_map = {
+        s.shot_index: s.video_path
+        for s in state.shots
+        if s.video_path and os.path.exists(s.video_path) and os.path.getsize(s.video_path) > 0
+    }
+    if clip_map:
+        stitched_filename = f"output_stitched_conform_{tgt_res}.mp4"
+        stitched_path = os.path.join(output_dir, stitched_filename)
+        if kept_edl:
+            active_edl = [it.model_dump() for it in kept_edl if it.shot_index in clip_map]
+            if active_edl:
+                state.stitched_video_path = await asyncio.to_thread(
+                    stitch_videos_with_edl,
+                    clip_map,
+                    active_edl,
+                    stitched_path,
+                )
+        else:
+            valid_clips = [
+                s.video_path
+                for s in target_shots
+                if s.video_path and os.path.exists(s.video_path) and os.path.getsize(s.video_path) > 0
+            ]
+            if not valid_clips:
+                valid_clips = list(clip_map.values())
+            state.stitched_video_path = await asyncio.to_thread(
+                stitch_videos,
+                valid_clips,
+                stitched_path,
+            )
+
+        state.resolution = tgt_res
+        stitch_details = {
+            "clips_count": len(clip_map),
+            "output_path": f"/output/{stitched_filename}",
+            "conform_resolution": tgt_res,
+            "edl_applied": bool(kept_edl),
+        }
+        state.log_event(agent="FFMPEGStitcherTool", action="CONCATENATE_CLIPS", details=stitch_details)
+        if event_callback:
+            event_callback({
+                "stage": "completion",
+                "agent": "FFMPEGStitcherTool",
+                "action": "CONCATENATE_CLIPS",
+                "details": stitch_details,
+                "state": state.model_dump(),
+            })
+
     return state
