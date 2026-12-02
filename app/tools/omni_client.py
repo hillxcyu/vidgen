@@ -579,6 +579,44 @@ def validate_upscale_transition(source_resolution: str, target_resolution: str) 
     return src, tgt
 
 
+_RESOLUTION_RANK = {"360p": 360, "480p": 480, "720p": 720, "1080p": 1080, "4k": 2160}
+
+
+def _probe_video_resolution_tier(video_bytes: bytes) -> Optional[str]:
+    """Probes actual MP4 pixel height via OpenCV to prevent redundant same-resolution upscales."""
+    if not video_bytes or len(video_bytes) < 64:
+        return None
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+            tf.write(video_bytes)
+            tmp_path = tf.name
+        cap = cv2.VideoCapture(tmp_path)
+        if not cap.isOpened():
+            return None
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        cap.release()
+        short_edge = min(w, h) if (w > 0 and h > 0) else max(w, h)
+        if short_edge <= 0:
+            return None
+        if short_edge <= 420:
+            return "360p"
+        if short_edge <= 800:
+            return "720p"
+        if short_edge <= 1200:
+            return "1080p"
+        return "4k"
+    except Exception:
+        return None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def upscale_omni_clip(
     video_bytes_or_b64: bytes | str,
     target_resolution: str = "720p",
@@ -591,11 +629,24 @@ def upscale_omni_clip(
     if isinstance(video_bytes_or_b64, (bytes, bytearray)):
         if len(video_bytes_or_b64) == 0:
             raise ValueError("Cannot upscale empty video bytes.")
-        video_b64 = base64.b64encode(bytes(video_bytes_or_b64)).decode("utf-8")
+        raw_bytes = bytes(video_bytes_or_b64)
+        video_b64 = base64.b64encode(raw_bytes).decode("utf-8")
     elif isinstance(video_bytes_or_b64, str) and video_bytes_or_b64.strip():
         video_b64 = video_bytes_or_b64.strip()
+        try:
+            raw_bytes = base64.b64decode(video_b64)
+        except Exception:
+            raw_bytes = b""
     else:
         raise ValueError("Provide non-empty MP4 bytes or base64 string to upscale_omni_clip.")
+
+    actual_res = _probe_video_resolution_tier(raw_bytes)
+    if actual_res and _RESOLUTION_RANK.get(actual_res, 0) >= _RESOLUTION_RANK.get(tgt_res, 0):
+        print(
+            f"[Omni Flash Upscale] Clip is already {actual_res} (>= target {tgt_res}); "
+            "skipping redundant upscale RPC."
+        )
+        return raw_bytes
 
     config = Config()
     active_client = client or get_genai_client(timeout_ms=config.VIDEO_GEN_TIMEOUT_MS)
@@ -607,7 +658,17 @@ def upscale_omni_clip(
         "timeout": float(config.VIDEO_GEN_TIMEOUT_MS) / 1000.0,
     }
 
-    interaction = active_client.interactions.create(**create_kwargs)
+    try:
+        interaction = active_client.interactions.create(**create_kwargs)
+    except Exception as up_err:
+        err_l = str(up_err).lower()
+        if "upsampling from source resolution" in err_l and "is not supported" in err_l and raw_bytes:
+            print(
+                f"[Omni Flash Upscale Notice] Backend reported '{up_err}'; "
+                "returning original clip bytes unchanged."
+            )
+            return raw_bytes
+        raise
     if hasattr(interaction, "output") and isinstance(interaction.output, bytes):
         return interaction.output
     if hasattr(interaction, "output") and isinstance(interaction.output, list):

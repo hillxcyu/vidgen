@@ -352,3 +352,24 @@ def test_generate_omni_clip_auto_disables_tpvg_when_audio_input_unsupported():
         reset_tpvg_audio_availability()
 
 
+def test_upscale_omni_clip_skips_when_already_at_target_resolution():
+    from unittest.mock import patch
+    from app.tools.omni_client import upscale_omni_clip
+
+    mock_client = MagicMock()
+    orig_bytes = b"already_720p_mp4_bytes" * 10
+    with patch("app.tools.omni_client._probe_video_resolution_tier", return_value="720p"):
+        out = upscale_omni_clip(orig_bytes, target_resolution="720p", source_resolution="360p", client=mock_client)
+    assert out == orig_bytes
+    mock_client.interactions.create.assert_not_called()
+
+    # Also verify graceful fallback if backend rejects same-resolution upsampling
+    mock_client2 = MagicMock()
+    mock_client2.interactions.create.side_effect = RuntimeError(
+        "Error code: 400 - {'error': {'message': 'Upsampling from source resolution 720p to target resolution 720p is not supported.', 'code': 'invalid_request'}}"
+    )
+    with patch("app.tools.omni_client._probe_video_resolution_tier", return_value=None):
+        out2 = upscale_omni_clip(orig_bytes, target_resolution="720p", source_resolution="360p", client=mock_client2)
+    assert out2 == orig_bytes
+
+
