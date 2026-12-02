@@ -19,3 +19,4 @@ output/
 dist/
 build/
 .terraform/
+benchmarks/private/

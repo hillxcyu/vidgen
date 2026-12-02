@@ -94,6 +94,12 @@ def upload_file_to_gcs(bucket: Optional[Any], local_path: str, gcs_blob_name: st
         return None
 
 
+def gcs_proxy_url(bucket_name: str, blob_path: str) -> str:
+    """Returns the server-authenticated GCS proxy path so media plays even under Public Access Prevention."""
+    clean_blob = blob_path.lstrip("/")
+    return f"/api/gcs/{bucket_name}/{clean_blob}"
+
+
 def save_run(
     run_id: str,
     original_intent: str,
@@ -108,29 +114,49 @@ def save_run(
     duration: int = 10,
     output_dir: str = "output",
     master_quality_report: Optional[Dict[str, Any]] = None,
+    status: str = "completed",
+    asset_library: Optional[List[Dict[str, Any]]] = None,
+    edl: Optional[List[Dict[str, Any]]] = None,
+    director_review_report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Saves a run to showcase, uploading media files to GCS and updating manifest index."""
+    """Saves a run (or incremental autosave checkpoint) to GCS and updates manifest index."""
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
     bucket_name = get_default_bucket_name()
     client = get_storage_client()
     bucket = ensure_gcs_bucket(client, bucket_name) if client else None
 
     gcs_urls = {}
-    
+
     if stitched_video_path and os.path.exists(stitched_video_path):
         filename = os.path.basename(stitched_video_path)
         blob_path = f"showcase/{run_id}/{filename}"
         url = upload_file_to_gcs(bucket, stitched_video_path, blob_path)
-        if url:
-            gcs_urls["stitched_video_url"] = url
+        if url and bucket:
+            gcs_urls["stitched_video_url"] = gcs_proxy_url(bucket.name, blob_path)
+            gcs_urls["gcs_stitched_video_url"] = url
 
     local_anchor = os.path.join(output_dir, "reference_anchor.png")
     if os.path.exists(local_anchor):
-        anchor_url = upload_file_to_gcs(bucket, local_anchor, f"showcase/{run_id}/reference_anchor.png")
-        if anchor_url:
-            gcs_urls["reference_anchor_url"] = anchor_url
+        anchor_blob = f"showcase/{run_id}/reference_anchor.png"
+        anchor_url = upload_file_to_gcs(bucket, local_anchor, anchor_blob)
+        if anchor_url and bucket:
+            gcs_urls["reference_anchor_url"] = gcs_proxy_url(bucket.name, anchor_blob)
+
+    # Persist pre-planned / Nano Banana identity anchors to GCS so thumbnails survive recycles
+    processed_assets: List[Dict[str, Any]] = []
+    for asset in asset_library or []:
+        a_copy = {k: v for k, v in asset.items() if k != "image_b64"}
+        prev_u = str(a_copy.get("preview_url") or "")
+        if prev_u.startswith("/output/"):
+            local_a = os.path.join(output_dir, os.path.basename(prev_u.split("?", 1)[0]))
+            if os.path.exists(local_a) and bucket:
+                a_blob = f"showcase/{run_id}/anchors/{os.path.basename(local_a)}"
+                if upload_file_to_gcs(bucket, local_a, a_blob):
+                    a_copy["preview_url"] = gcs_proxy_url(bucket.name, a_blob)
+        processed_assets.append(a_copy)
 
     processed_shots = []
+    completed_count = 0
     if shots:
         for shot in shots:
             shot_copy = dict(shot)
@@ -140,30 +166,42 @@ def save_run(
             local_frame = os.path.join(output_dir, f"shot_{s_idx}_last_frame.png")
 
             if not shot_copy.get("video_url"):
-                shot_copy["video_url"] = f"/output/shot_{s_idx}.mp4"
+                shot_copy["video_url"] = f"/output/shot_{s_idx}.mp4" if os.path.exists(local_clip) else None
             if not shot_copy.get("frame_url"):
-                shot_copy["frame_url"] = f"/output/shot_{s_idx}_last_frame.png"
+                shot_copy["frame_url"] = f"/output/shot_{s_idx}_last_frame.png" if os.path.exists(local_frame) else None
 
-            if os.path.exists(local_clip):
-                url = upload_file_to_gcs(bucket, local_clip, f"showcase/{run_id}/shot_{s_idx}.mp4")
-                if url:
+            if os.path.exists(local_clip) and os.path.getsize(local_clip) > 0:
+                clip_blob = f"showcase/{run_id}/shot_{s_idx}.mp4"
+                url = upload_file_to_gcs(bucket, local_clip, clip_blob)
+                if url and bucket:
                     shot_copy["gcs_video_url"] = url
+                    shot_copy["video_url"] = gcs_proxy_url(bucket.name, clip_blob)
+                if shot_copy.get("status") == "completed":
+                    completed_count += 1
+            elif shot_copy.get("status") == "completed" and (shot_copy.get("video_url") or shot_copy.get("gcs_video_url")):
+                completed_count += 1
 
             if os.path.exists(local_first_frame):
-                f0_url = upload_file_to_gcs(bucket, local_first_frame, f"showcase/{run_id}/shot_{s_idx}_first_frame.png")
-                if f0_url:
+                f0_blob = f"showcase/{run_id}/shot_{s_idx}_first_frame.png"
+                f0_url = upload_file_to_gcs(bucket, local_first_frame, f0_blob)
+                if f0_url and bucket:
                     shot_copy["gcs_first_frame_url"] = f0_url
 
             if os.path.exists(local_frame):
-                url = upload_file_to_gcs(bucket, local_frame, f"showcase/{run_id}/shot_{s_idx}_last_frame.png")
-                if url:
+                f_blob = f"showcase/{run_id}/shot_{s_idx}_last_frame.png"
+                url = upload_file_to_gcs(bucket, local_frame, f_blob)
+                if url and bucket:
                     shot_copy["gcs_frame_url"] = url
+                    shot_copy["frame_url"] = gcs_proxy_url(bucket.name, f_blob)
 
             processed_shots.append(shot_copy)
 
     run_entry = {
         "run_id": run_id,
+        "status": status,
+        "completed_shots": completed_count,
         "pinned_at": timestamp,
+        "updated_at": timestamp,
         "original_intent": original_intent,
         "num_shots": num_shots,
         "mode": mode,
@@ -175,10 +213,13 @@ def save_run(
         "stitched_video_url": gcs_urls.get("stitched_video_url", f"/output/{os.path.basename(stitched_video_path)}" if stitched_video_path else None),
         "reference_anchor_url": gcs_urls.get("reference_anchor_url"),
         "gcs_bucket": bucket.name if bucket else None,
-        "gcs_synced": bool(gcs_urls.get("stitched_video_url")),
+        "gcs_synced": bool(gcs_urls.get("stitched_video_url") or completed_count > 0),
         "shots": processed_shots,
+        "asset_library": processed_assets,
+        "edl": edl or [],
         "master_quality_report": master_quality_report,
-        "trajectory_logs": trajectory_logs or []
+        "director_review_report": director_review_report,
+        "trajectory_logs": trajectory_logs or [],
     }
 
     manifest_path = os.path.join(output_dir, "saved_runs.json")

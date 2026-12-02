@@ -240,6 +240,12 @@ class ShotExtendRequest(BaseModel):
     edl: Optional[List[Dict[str, Any]]] = None
 
 
+class ResumePipelineRequest(BaseModel):
+    run_id: str
+    max_attempts: Optional[int] = None
+    draft_mode: Optional[bool] = None
+
+
 @contextlib.asynccontextmanager
 async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     from app.agent import app as adk_app
@@ -695,6 +701,72 @@ async def run_adk_pipeline_background(adk_session: Session):
             storyboard=parsed_sb,
         )
 
+        def _serialize_pipeline_shots_and_assets(ps: PipelineState) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            s_data = [
+                {
+                    "shot_index": s.shot_index,
+                    "prompt": s.prompt,
+                    "spoken_dialogue": s.spoken_dialogue,
+                    "evaluation_criteria": s.evaluation_criteria,
+                    "mode_override": s.mode_override,
+                    "mode_rationale": s.mode_rationale,
+                    "asset_ids": list(s.asset_ids or []),
+                    "raw_duration_sec": s.raw_duration_sec or float(duration or 10),
+                    "quality_score": s.quality_score,
+                    "detected_genmedia_issues": list(s.detected_genmedia_issues or []),
+                    "transcript_wer": s.transcript_wer,
+                    "edit_goal": s.edit_goal,
+                    "video_path": f"/output/shot_{s.shot_index}.mp4" if (s.video_path and os.path.exists(s.video_path)) else None,
+                    "video_url": f"/output/shot_{s.shot_index}.mp4" if (s.video_path and os.path.exists(s.video_path)) else None,
+                    "frame_path": f"/output/shot_{s.shot_index}_last_frame.png",
+                    "frame_url": f"/output/shot_{s.shot_index}_last_frame.png",
+                    "status": s.status,
+                }
+                for s in ps.shots
+            ]
+            a_lib = [
+                {
+                    "asset_id": a.asset_id,
+                    "label": a.label,
+                    "category": a.category,
+                    "description": a.description,
+                    "source": a.source,
+                    "derived_from_asset_id": a.derived_from_asset_id,
+                    "preview_url": a.preview_url,
+                }
+                for a in (ps.asset_library or [])
+            ]
+            return s_data, a_lib
+
+        def _schedule_autosave(checkpoint_status: str = "in_progress") -> None:
+            try:
+                s_data, a_lib = _serialize_pipeline_shots_and_assets(pipeline_state)
+                edl_ser = [it.model_dump() for it in (pipeline_state.edl or [])]
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        save_run,
+                        run_id=target_run_id,
+                        original_intent=prompt,
+                        num_shots=num_shots,
+                        mode=valid_mode,
+                        stitched_video_path=pipeline_state.stitched_video_path,
+                        shots=s_data,
+                        trajectory_logs=state_dict.get("trajectory_logs", []),
+                        voice_transcript=voice_transcript,
+                        aspect_ratio=aspect_ratio,
+                        resolution=resolution,
+                        duration=duration,
+                        output_dir=OUTPUT_DIR,
+                        master_quality_report=pipeline_state.master_quality_report,
+                        status=checkpoint_status,
+                        asset_library=a_lib,
+                        edl=edl_ser,
+                        director_review_report=pipeline_state.director_review_report,
+                    )
+                )
+            except Exception as auto_err:
+                print(f"[Autosave Notice]: {auto_err}")
+
         def _on_pipeline_event(ev: Dict[str, Any]) -> None:
             action = ev.get("action", "PIPELINE_EVENT")
             agent = ev.get("agent", "OrchestratorAgent")
@@ -714,6 +786,9 @@ async def run_adk_pipeline_background(adk_session: Session):
                 },
                 state_dict,
             )
+            # Incremental GCS autosave after anchors, storyboard, each completed shot, EDL, and director review
+            if action in ("PLAN_SHOT_ASSETS", "GENERATE_STORYBOARD", "EVALUATE_QUALITY", "UPSCALE_SHOT", "EDITOR_CUT_EDL", "DIRECTOR_FINAL_REVIEW"):
+                _schedule_autosave("in_progress")
 
         pipeline_state = await run_pipeline_async(
             pipeline_state,
@@ -814,7 +889,7 @@ async def run_adk_pipeline_background(adk_session: Session):
                 state_dict,
             )
 
-            await asyncio.to_thread(
+            saved_entry = await asyncio.to_thread(
                 save_run,
                 run_id=target_run_id,
                 original_intent=prompt,
@@ -829,11 +904,22 @@ async def run_adk_pipeline_background(adk_session: Session):
                 duration=duration,
                 output_dir=OUTPUT_DIR,
                 master_quality_report=pipeline_state.master_quality_report,
+                status="completed",
+                asset_library=asset_lib_serialized,
+                edl=edl_serialized,
+                director_review_report=pipeline_state.director_review_report,
             )
+            if saved_entry.get("stitched_video_url"):
+                result_summary["stitched_video_url"] = saved_entry["stitched_video_url"]
+                result_summary["shots"] = saved_entry.get("shots") or shots_data
+                result_summary["asset_library"] = saved_entry.get("asset_library") or asset_lib_serialized
+        elif state_dict.get("status") == "stopped":
+            _schedule_autosave("interrupted")
 
     except Exception as e:
         import traceback
         traceback.print_exc()
+        _schedule_autosave("interrupted")
         state_dict["status"] = "failed"
         state_dict["error"] = str(e)
         broadcast_log(
@@ -1462,6 +1548,218 @@ async def extend_shot_endpoint(req: ShotExtendRequest):
         "edl": [it.model_dump() for it in updated_state.edl],
         "stitched_video": f"/output/{stitched_fn}?v={ts_bust}" if stitched_fn else None,
         "final_duration": f"{final_dur:.1f}s" if final_dur > 0.5 else None,
+    }
+
+
+@app.post("/api/pipeline/resume")
+async def resume_pipeline_endpoint(req: ResumePipelineRequest):
+    """Resumes an autosaved/interrupted run from GCS, skipping already-completed shots."""
+    from app.agents.pipeline import run_production_loop_async
+    from app.state import ReferenceAsset
+
+    saved = await asyncio.to_thread(get_saved_runs, OUTPUT_DIR)
+    run = next((r for r in saved if r.get("run_id") == req.run_id), None)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Autosaved run '{req.run_id}' not found.")
+
+    # Restore anchor PNGs & completed shot MP4s from GCS back to OUTPUT_DIR
+    restored_assets: List[ReferenceAsset] = []
+    for a in run.get("asset_library") or []:
+        local_a = _resolve_local_media_path(a.get("preview_url"), f"anchor_{a.get('asset_id', 'ref')}.png")
+        b64_data = None
+        if local_a and os.path.exists(local_a):
+            with open(local_a, "rb") as fp:
+                b64_data = base64.b64encode(fp.read()).decode("utf-8")
+        restored_assets.append(
+            ReferenceAsset(
+                asset_id=str(a.get("asset_id") or "ref"),
+                label=str(a.get("label") or a.get("asset_id") or "ref"),
+                category=a.get("category") if a.get("category") in ("character", "product", "prop", "animal", "environment", "other") else "character",
+                description=str(a.get("description") or ""),
+                source=a.get("source") if a.get("source") in ("user_upload", "nano_banana_generated", "nano_banana_variant") else "nano_banana_generated",
+                derived_from_asset_id=a.get("derived_from_asset_id"),
+                image_b64=b64_data,
+                preview_url=a.get("preview_url"),
+            )
+        )
+
+    restored_shots: List[VideoShot] = []
+    for idx, sh in enumerate(run.get("shots") or [], start=1):
+        s_idx = int(sh.get("shot_index", idx))
+        local_clip = _resolve_local_media_path(sh.get("video_url") or sh.get("gcs_video_url"), f"shot_{s_idx}.mp4")
+        has_clip = bool(local_clip and os.path.exists(local_clip) and os.path.getsize(local_clip) > 0)
+        restored_shots.append(
+            VideoShot(
+                shot_index=s_idx,
+                prompt=str(sh.get("prompt") or f"Shot {s_idx}"),
+                spoken_dialogue=sh.get("spoken_dialogue"),
+                evaluation_criteria=sh.get("evaluation_criteria"),
+                mode_override=sh.get("mode_override") if sh.get("mode_override") in ("reference", "i2v_chaining", "video_extend", "tpvg_tts") else "reference",
+                mode_rationale=sh.get("mode_rationale"),
+                asset_ids=list(sh.get("asset_ids") or []),
+                video_path=local_clip if has_clip else None,
+                raw_duration_sec=sh.get("raw_duration_sec"),
+                quality_score=sh.get("quality_score"),
+                status="completed" if has_clip else "pending",
+            )
+        )
+
+    if not restored_shots:
+        raise HTTPException(status_code=400, detail="No storyboard shots found in autosaved checkpoint to resume.")
+
+    initial_state = {
+        "original_intent": run.get("original_intent") or "",
+        "num_shots": len(restored_shots),
+        "mode": run.get("mode") or "auto",
+        "aspect_ratio": run.get("aspect_ratio") or "16:9",
+        "resolution": run.get("resolution") or "720p",
+        "draft_mode": bool(req.draft_mode) if req.draft_mode is not None else False,
+        "draft_resolution": "360p",
+        "duration": int(run.get("duration") or 10),
+        "max_attempts": int(req.max_attempts or 2),
+        "voice_transcript": run.get("voice_transcript"),
+        "target_run_id": req.run_id,
+        "status": "running",
+        "step": 4,
+        "trajectory_logs": list(run.get("trajectory_logs") or []),
+        "result": None,
+    }
+    adk_session = await adk_session_service.create_session(
+        app_name="vidgen-omni",
+        user_id="xcyu",
+        state=initial_state,
+    )
+    sess_id = adk_session.id
+
+    async def _resume_worker() -> None:
+        st_dict = adk_session.state
+        ps = PipelineState(
+            original_intent=initial_state["original_intent"],
+            num_shots=len(restored_shots),
+            mode=initial_state["mode"] if initial_state["mode"] in ("auto", "reference", "i2v_chaining", "video_extend", "hybrid", "tpvg_tts") else "auto",
+            aspect_ratio=initial_state["aspect_ratio"],
+            resolution=initial_state["resolution"],
+            draft_mode=initial_state["draft_mode"],
+            duration=initial_state["duration"],
+            max_attempts=initial_state["max_attempts"],
+            voice_transcript=initial_state["voice_transcript"],
+            asset_library=restored_assets,
+            reference_assets_b64=[a.image_b64 for a in restored_assets if a.image_b64][:6],
+            shots=restored_shots,
+        )
+
+        def _on_ev(ev: Dict[str, Any]) -> None:
+            act = ev.get("action", "PIPELINE_EVENT")
+            broadcast_log(
+                sess_id,
+                {"step": 6, "agent": ev.get("agent", "OrchestratorAgent"), "action": act, "details": ev.get("details") or {}},
+                st_dict,
+            )
+            if act in ("EVALUATE_QUALITY", "UPSCALE_SHOT", "EDITOR_CUT_EDL", "DIRECTOR_FINAL_REVIEW"):
+                s_snap = [
+                    {
+                        "shot_index": s.shot_index,
+                        "prompt": s.prompt,
+                        "spoken_dialogue": s.spoken_dialogue,
+                        "mode_override": s.mode_override,
+                        "asset_ids": list(s.asset_ids or []),
+                        "quality_score": s.quality_score,
+                        "status": s.status,
+                    }
+                    for s in ps.shots
+                ]
+                a_snap = [{k: v for k, v in a.model_dump().items() if k != "image_b64"} for a in ps.asset_library]
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        save_run,
+                        run_id=req.run_id,
+                        original_intent=ps.original_intent,
+                        num_shots=len(ps.shots),
+                        mode=ps.mode,
+                        stitched_video_path=ps.stitched_video_path,
+                        shots=s_snap,
+                        voice_transcript=ps.voice_transcript,
+                        aspect_ratio=ps.aspect_ratio,
+                        resolution=ps.resolution,
+                        duration=ps.duration,
+                        output_dir=OUTPUT_DIR,
+                        status="in_progress",
+                        asset_library=a_snap,
+                        edl=[it.model_dump() for it in (ps.edl or [])],
+                        director_review_report=ps.director_review_report,
+                    )
+                )
+
+        try:
+            ps = await run_production_loop_async(
+                state=ps,
+                output_dir=OUTPUT_DIR,
+                event_callback=_on_ev,
+                is_stopped=lambda: st_dict.get("status") == "stopped",
+            )
+            s_final = [
+                {
+                    "shot_index": s.shot_index,
+                    "prompt": s.prompt,
+                    "spoken_dialogue": s.spoken_dialogue,
+                    "mode_override": s.mode_override,
+                    "mode_rationale": s.mode_rationale,
+                    "asset_ids": list(s.asset_ids or []),
+                    "raw_duration_sec": s.raw_duration_sec or float(ps.duration),
+                    "quality_score": s.quality_score,
+                    "video_url": f"/output/shot_{s.shot_index}.mp4",
+                    "status": s.status,
+                }
+                for s in ps.shots
+            ]
+            a_final = [{k: v for k, v in a.model_dump().items() if k != "image_b64"} for a in ps.asset_library]
+            edl_final = [it.model_dump() for it in (ps.edl or build_default_edl(ps))]
+            saved_final = await asyncio.to_thread(
+                save_run,
+                run_id=req.run_id,
+                original_intent=ps.original_intent,
+                num_shots=len(ps.shots),
+                mode=ps.mode,
+                stitched_video_path=ps.stitched_video_path,
+                shots=s_final,
+                trajectory_logs=st_dict.get("trajectory_logs", []),
+                voice_transcript=ps.voice_transcript,
+                aspect_ratio=ps.aspect_ratio,
+                resolution=ps.resolution,
+                duration=ps.duration,
+                output_dir=OUTPUT_DIR,
+                master_quality_report=ps.master_quality_report,
+                status="completed",
+                asset_library=a_final,
+                edl=edl_final,
+                director_review_report=ps.director_review_report,
+            )
+            res_summary = {
+                "status": "completed",
+                "run_id": req.run_id,
+                "stitched_video_url": saved_final.get("stitched_video_url"),
+                "shots": saved_final.get("shots") or s_final,
+                "asset_library": saved_final.get("asset_library") or a_final,
+                "edl": edl_final,
+                "master_quality_report": ps.master_quality_report,
+                "director_review_report": ps.director_review_report,
+            }
+            st_dict["status"] = "completed"
+            st_dict["result"] = res_summary
+            broadcast_log(sess_id, {"step": 9, "agent": "OrchestratorAgent", "action": "COMPLETE_PIPELINE", "details": res_summary}, st_dict)
+        except Exception as err:
+            st_dict["status"] = "failed"
+            broadcast_log(sess_id, {"step": 0, "agent": "OrchestratorAgent", "action": "PIPELINE_FAILED", "details": {"error": str(err)}}, st_dict)
+
+    task = asyncio.create_task(_resume_worker())
+    active_tasks[sess_id] = task
+    completed_already = sum(1 for s in restored_shots if s.status == "completed")
+    return {
+        "session_id": sess_id,
+        "run_id": req.run_id,
+        "status": "running",
+        "completed_shots": completed_already,
+        "total_shots": len(restored_shots),
     }
 
 

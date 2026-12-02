@@ -1925,6 +1925,8 @@ async def run_production_loop_async(
             async with sem:
                 if is_stopped and is_stopped():
                     return None
+                if shot.status == "completed" and shot.video_path and os.path.exists(shot.video_path) and os.path.getsize(shot.video_path) > 0:
+                    return shot.video_path
                 clip_p = await _execute_single_shot(
                     idx=idx,
                     shot=shot,
@@ -1969,22 +1971,26 @@ async def run_production_loop_async(
             eff_mode = effective_modes[idx]
             frame_filename = os.path.join(output_dir, f"shot_{shot.shot_index}_last_frame.png")
 
-            clip_p = await _execute_single_shot(
-                idx=idx,
-                shot=shot,
-                effective_mode=eff_mode,
-                state=state,
-                output_dir=output_dir,
-                prev_frame_b64=prev_frame_b64 if eff_mode == "i2v_chaining" else None,
-                prev_last_frame_b64=prev_last_frame_b64,
-                prev_clip_path=prev_clip_path,
-                prev_video_tail_b64=prev_video_tail_b64 if eff_mode == "video_extend" else None,
-                prev_video_tail_sec=prev_video_tail_sec if eff_mode == "video_extend" else 0.0,
-                client=client,
-                rater_client=rater_client,
-                event_callback=event_callback,
-                is_stopped=is_stopped,
-            )
+            # Resume support: skip already-completed shots that have a valid local clip on disk
+            if shot.status == "completed" and shot.video_path and os.path.exists(shot.video_path) and os.path.getsize(shot.video_path) > 0:
+                clip_p = shot.video_path
+            else:
+                clip_p = await _execute_single_shot(
+                    idx=idx,
+                    shot=shot,
+                    effective_mode=eff_mode,
+                    state=state,
+                    output_dir=output_dir,
+                    prev_frame_b64=prev_frame_b64 if eff_mode == "i2v_chaining" else None,
+                    prev_last_frame_b64=prev_last_frame_b64,
+                    prev_clip_path=prev_clip_path,
+                    prev_video_tail_b64=prev_video_tail_b64 if eff_mode == "video_extend" else None,
+                    prev_video_tail_sec=prev_video_tail_sec if eff_mode == "video_extend" else 0.0,
+                    client=client,
+                    rater_client=rater_client,
+                    event_callback=event_callback,
+                    is_stopped=is_stopped,
+                )
             if not clip_p:
                 continue
 

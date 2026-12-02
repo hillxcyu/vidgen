@@ -282,3 +282,49 @@ async def test_asset_planner_reuses_and_generates_identity_locked_anchors(tmp_pa
     assert len(_resolve_shot_reference_images(state, shot2)) == 2
     assert _resolve_effective_shot_mode(state, shot1, 0) == "reference"
     assert _resolve_effective_shot_mode(state, shot2, 1) == "reference"
+
+
+def test_autosave_checkpoint_and_resume_ui_and_benchmark_parser(tmp_path):
+    """Verifies GCS autosave checkpoint metadata, Resume button in UI, and benchmark case normalization."""
+    from app.fast_api_app import app
+    from app.tools.gcs_storage import save_run, gcs_proxy_url
+    from scripts.run_benchmark import normalize_benchmark_case
+
+    assert gcs_proxy_url("my-bucket", "showcase/r1/shot_1.mp4") == "/api/gcs/my-bucket/showcase/r1/shot_1.mp4"
+
+    c1 = _make_dummy_mp4(str(tmp_path / "shot_1.mp4"), seconds=2.0)
+    with patch("app.tools.gcs_storage.get_storage_client", return_value=None):
+        entry = save_run(
+            run_id="run_autosave_1",
+            original_intent="Long 4-shot commercial",
+            num_shots=4,
+            mode="auto",
+            shots=[
+                {"shot_index": 1, "prompt": "Shot 1", "status": "completed", "video_url": "/output/shot_1.mp4"},
+                {"shot_index": 2, "prompt": "Shot 2", "status": "pending"},
+            ],
+            output_dir=str(tmp_path),
+            status="in_progress",
+            asset_library=[{"asset_id": "hero", "label": "Hero", "preview_url": "/output/anchor_hero.png"}],
+        )
+    assert entry["status"] == "in_progress"
+    assert entry["completed_shots"] == 1
+    assert len(entry["asset_library"]) == 1
+
+    client = TestClient(app)
+    html = client.get("/").text
+    assert 'id="btnResumeRun"' in html
+    assert "resumeAutosavedRun" in html
+
+    case = normalize_benchmark_case({
+        "编号": "S002",
+        "场景类别": "短剧",
+        "prompt": "30s Parisian night scene",
+        "素材文件": "ref_1.jpg; ref_2.jpg",
+        "要求时长（秒）": "30",
+        "要求画幅": "16:9",
+        "分辨率": "720p",
+    })
+    assert case["case_id"] == "S002"
+    assert case["num_shots"] == 3
+    assert case["asset_files"] == ["ref_1.jpg", "ref_2.jpg"]

@@ -283,6 +283,7 @@
             <span id="masterSeamBadge" class="hidden text-xs px-2 py-0.5 rounded-full border border-[var(--success)] text-[var(--success)] font-mono">Seam —</span>
           </div>
           <div class="flex items-center gap-1.5 text-xs flex-wrap">
+            <button id="btnResumeRun" type="button" onclick="resumeAutosavedRun()" class="hidden px-2.5 py-1 rounded-md bg-[var(--success)] text-black font-semibold cursor-pointer">▶ Resume Remaining</button>
             <button id="vbtn-editor" type="button" onclick="switchCenterView('editor')" class="tab-active px-2.5 py-1 rounded-md cursor-pointer">Editor Timeline</button>
             <button id="vbtn-board" type="button" onclick="switchCenterView('board')" class="px-2.5 py-1 rounded-md border border-[var(--card-border)] text-[var(--muted)] cursor-pointer">Shot Cards</button>
             <button id="btnDirectorReview" type="button" onclick="runDirectorReview()" class="px-2.5 py-1 rounded-md border border-[var(--warning)] text-[var(--warning)] font-semibold cursor-pointer">Director Review</button>
@@ -1049,6 +1050,40 @@
       renderEdlPanel();
       renderDirectorReview();
       renderAssetsPanels();
+      updateResumeButtonVisibility();
+    }
+
+    function updateResumeButtonVisibility() {
+      const btn = document.getElementById("btnResumeRun");
+      if (!btn) return;
+      const hasIncomplete = !studio.isRunning && studio.runId && studio.shots.some(s => s.status !== "completed" || !s.video_url);
+      btn.classList.toggle("hidden", !hasIncomplete);
+    }
+
+    async function resumeAutosavedRun() {
+      if (!studio.runId) return;
+      studio.isRunning = true;
+      document.getElementById("stopBtn").classList.remove("hidden");
+      document.getElementById("btnResumeRun").classList.add("hidden");
+      showToast("Resuming remaining shots from GCS autosave checkpoint...");
+      try {
+        const res = await fetch("/api/pipeline/resume", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ run_id: studio.runId }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Resume failed");
+        studio.sessionId = data.session_id;
+        localStorage.setItem("vidgen_active_session_id", data.session_id);
+        showToast(`Resumed! Skipping ${data.completed_shots}/${data.total_shots} already-saved shots...`);
+        connectEventStream(data.session_id);
+      } catch (err) {
+        studio.isRunning = false;
+        document.getElementById("stopBtn").classList.add("hidden");
+        updateResumeButtonVisibility();
+        showToast(`Resume error: ${err.message}`, true);
+      }
     }
 
     function renderTimelineAndInspector() {
@@ -1603,20 +1638,36 @@
         rightList.innerHTML = `<div class="text-[var(--muted)]">No saved runs yet.</div>`;
         return;
       }
-      landingGrid.innerHTML = studio.savedRuns.slice(0, 6).map((r, idx) => `
+      landingGrid.innerHTML = studio.savedRuns.slice(0, 6).map((r, idx) => {
+        const total = r.num_shots || (r.shots || []).length;
+        const done = r.completed_shots != null ? r.completed_shots : (r.shots || []).filter(s => s.status === "completed").length;
+        const isPartial = r.status && r.status !== "completed";
+        const badge = isPartial
+          ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px]">AUTOSAVED ${done}/${total}</span>`
+          : `<span class="text-[var(--primary)] font-semibold shrink-0">Open →</span>`;
+        return `
         <button type="button" onclick="openSavedRun(${idx})" class="text-left p-3.5 rounded-xl bg-[var(--card)] border border-[var(--card-border)] hover:border-[var(--primary)] transition cursor-pointer flex items-center justify-between gap-2">
           <div class="min-w-0">
             <div class="font-semibold text-sm truncate">${escapeHtml(r.original_intent || r.run_id)}</div>
-            <div class="text-[var(--muted)] mt-0.5">${r.num_shots || (r.shots || []).length} shots · ${escapeHtml(r.resolution || "720p")}</div>
+            <div class="text-[var(--muted)] mt-0.5">${total} shots · ${escapeHtml(r.resolution || "720p")}</div>
           </div>
-          <span class="text-[var(--primary)] font-semibold shrink-0">Open →</span>
-        </button>`).join("");
+          ${badge}
+        </button>`;
+      }).join("");
 
-      rightList.innerHTML = studio.savedRuns.map((r, idx) => `
+      rightList.innerHTML = studio.savedRuns.map((r, idx) => {
+        const total = r.num_shots || (r.shots || []).length;
+        const done = r.completed_shots != null ? r.completed_shots : (r.shots || []).filter(s => s.status === "completed").length;
+        const isPartial = r.status && r.status !== "completed";
+        return `
         <div onclick="openSavedRun(${idx})" class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--card-border)] hover:border-[var(--primary)] cursor-pointer space-y-1">
-          <div class="font-semibold truncate">${escapeHtml(r.original_intent || r.run_id)}</div>
-          <div class="text-[var(--muted)]">${r.num_shots || (r.shots || []).length} shots · ${escapeHtml(r.resolution || "720p")}</div>
-        </div>`).join("");
+          <div class="flex items-center justify-between gap-1">
+            <span class="font-semibold truncate">${escapeHtml(r.original_intent || r.run_id)}</span>
+            ${isPartial ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--warning)] text-[var(--warning)] font-mono text-[10px] shrink-0">${done}/${total}</span>` : ""}
+          </div>
+          <div class="text-[var(--muted)]">${total} shots · ${escapeHtml(r.resolution || "720p")}</div>
+        </div>`;
+      }).join("");
     }
 
     function openSavedRun(idx) {
@@ -1624,7 +1675,9 @@
       if (!r) return;
       studio.runId = r.run_id;
       studio.originalIntent = r.original_intent || "";
-      studio.edl = [];
+      studio.edl = Array.isArray(r.edl) ? r.edl : [];
+      studio.assetLibrary = Array.isArray(r.asset_library) ? r.asset_library : [];
+      studio.selectedShotIndex = null;
       studio.directorReview = r.director_review_report || null;
       document.getElementById("activeBriefPill").textContent = `Brief: ${studio.originalIntent.slice(0, 42)}${studio.originalIntent.length > 42 ? "…" : ""}`;
       enterStudioView();
@@ -1633,16 +1686,20 @@
         stitched_video_url: r.stitched_video_url || r.stitched_video_path,
         final_duration: r.final_duration || `${(r.shots || []).length * 10}s`,
         shots: r.shots || [],
+        edl: r.edl || [],
+        asset_library: r.asset_library || [],
         master_quality_report: r.master_quality_report || null,
         director_review_report: r.director_review_report || null,
       });
-      setStageProgress(5);
-      showToast(`Loaded showcase run: ${studio.originalIntent.slice(0, 40)}`);
+      setStageProgress(r.status && r.status !== "completed" ? 3 : 5);
+      showToast(r.status && r.status !== "completed"
+        ? `Recovered autosaved checkpoint (${r.completed_shots || 0}/${r.num_shots || 0} shots) — click '▶ Resume Remaining' to finish!`
+        : `Loaded showcase run: ${studio.originalIntent.slice(0, 40)}`);
     }
 
     // ======================== INITIALIZATION ========================
     window.addEventListener("DOMContentLoaded", async () => {
-      loadSavedRuns();
+      await loadSavedRuns();
       const savedSessionId = localStorage.getItem("vidgen_active_session_id");
       if (savedSessionId) {
         try {
@@ -1661,7 +1718,13 @@
             }
           }
         } catch (_) {}
+        // If session was interrupted/recycled, auto-recover its GCS autosaved checkpoint!
+        const savedIdx = studio.savedRuns.findIndex(r => r.run_id === savedSessionId);
         localStorage.removeItem("vidgen_active_session_id");
+        if (savedIdx >= 0) {
+          openSavedRun(savedIdx);
+          return;
+        }
       }
       showLandingPage();
     });
