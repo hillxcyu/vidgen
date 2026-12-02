@@ -406,8 +406,18 @@ def generate_anchor_with_nanobanana(
     base_anchor_b64: Optional[str] = None,
     aspect_ratio: str = "1:1",
     client: Optional[genai.Client] = None,
+    style_bible: Optional[str] = None,
 ) -> bytes:
     """Generates a canonical `#FFFFFF` studio anchor (or identity-locked variant) via Nano Banana."""
+    style_clause = (
+        f"LOCKED PROJECT ART STYLE (MANDATORY): Render strictly in this visual style — {style_bible.strip()}. "
+        "Do NOT switch to photorealism if the style specifies animation, illustration, cel shading, claymation, or stylized art. "
+        if style_bible and style_bible.strip()
+        else ""
+    )
+    medium_prefix = "canonical" if (style_bible and style_bible.strip()) else "photorealistic canonical"
+    env_prefix = "clean cinematic" if (style_bible and style_bible.strip()) else "clean, photorealistic cinematic"
+
     contents: List[Any] = []
     if base_anchor_b64:
         decoded = decode_valid_image_b64(base_anchor_b64)
@@ -415,22 +425,25 @@ def generate_anchor_with_nanobanana(
             contents.append(types.Part.from_bytes(data=decoded[0], mime_type=decoded[1]))
             prompt = (
                 f"Generate a new reference anchor of the EXACT SAME identity from the attached image, updated as '{label}': {description}. "
+                f"{style_clause}"
                 "STRICT IDENTITY LOCK: Preserve the exact facial features, age, hair/fur color & markings, body proportions, and unique traits from the attached canonical anchor. "
-                "Render centered on a seamless pure solid white (#FFFFFF) studio background with soft even lighting, full subject visible, zero text or watermarks."
+                "Render centered on a seamless pure solid white (#FFFFFF) background with clean even lighting, full subject visible, zero text or watermarks."
             )
             contents.append(prompt)
             return _call_nanobanana_image(contents, aspect_ratio=aspect_ratio, client=client)
 
     if category == "environment":
         prompt = (
-            f"Create a clean, photorealistic cinematic location reference plate for '{label}': {description}. "
-            "No characters or people in frame, natural lighting, zero text, zero watermarks, full edge-to-edge composition."
+            f"Create a {env_prefix} location reference plate for '{label}': {description}. "
+            f"{style_clause}"
+            "No characters or people in frame, cohesive lighting, zero text, zero watermarks, full edge-to-edge composition."
         )
         return _call_nanobanana_image([prompt], aspect_ratio="16:9", client=client)
 
     prompt = (
-        f"Create a photorealistic canonical studio reference anchor of a single isolated {category} '{label}': {description}. "
-        "Centered on a seamless, pure solid white (#FFFFFF) studio background. Soft even studio lighting, sharp focus, "
+        f"Create a {medium_prefix} reference anchor of a single isolated {category} '{label}': {description}. "
+        f"{style_clause}"
+        "Centered on a seamless, pure solid white (#FFFFFF) background. Clean even lighting, sharp focus, "
         "full body/object clearly visible without cropping, zero background clutter, zero text, zero watermarks."
     )
     return _call_nanobanana_image([prompt], aspect_ratio=aspect_ratio, client=client)
@@ -495,9 +508,16 @@ async def plan_and_generate_shot_assets_async(
         for sb in state.storyboard
     ]
 
+    style_bible = getattr(state, "style_bible", None)
+    style_bible_line = (
+        f"Locked Project Style Bible (EVERY asset description and generated anchor MUST match this exact visual medium & art style): {style_bible}\n"
+        if style_bible and str(style_bible).strip()
+        else ""
+    )
     plan_prompt = (
         "You are the Pre-Production Asset Planner for a multi-shot Gemini Omni R2V commercial.\n"
         f"Original Brief: {state.original_intent}\n"
+        f"{style_bible_line}"
         f"Existing Canonical Anchors (MUST REUSE whenever possible): {json.dumps(existing_summary, ensure_ascii=False)}\n"
         f"Storyboard Scenes: {json.dumps(scenes_summary, ensure_ascii=False)}\n\n"
         "RULES:\n"
@@ -549,6 +569,7 @@ async def plan_and_generate_shot_assets_async(
                 base_b64,
                 "1:1",
                 active_client,
+                style_bible,
             )
             img_b64 = base64.b64encode(img_bytes).decode("utf-8")
             prev_url = None

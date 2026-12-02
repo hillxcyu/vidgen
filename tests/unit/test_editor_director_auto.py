@@ -261,7 +261,7 @@ async def test_asset_planner_reuses_and_generates_identity_locked_anchors(tmp_pa
     fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?\x00\x05\xfe\x02\xfe\xdc\xccY\xe7\x00\x00\x00\x00IEND\xaeB`\x82"
     base_calls = []
 
-    def _fake_nb(label, desc, category="character", base_anchor_b64=None, aspect_ratio="1:1", client=None):
+    def _fake_nb(label, desc, category="character", base_anchor_b64=None, aspect_ratio="1:1", client=None, style_bible=None):
         base_calls.append((label, base_anchor_b64 is not None))
         return fake_png
 
@@ -463,3 +463,51 @@ def test_tts_lyria_audio_studio_and_ffmpeg_mix(tmp_path):
     html = TestClient(app).get("/").text
     for elem in ("enableTtsSoundtrackCheckbox", "enableLyriaMusicCheckbox", "btnGenTts", "btnGenLyria", "btnMixSoundtrack"):
         assert elem in html
+
+
+@pytest.mark.asyncio
+async def test_project_style_bible_propagates_across_all_shots_and_anchors():
+    """Verifies style_bible is extracted once and enforced across every shot prompt and Nano Banana anchor."""
+    from unittest.mock import AsyncMock
+    from app.agents.pipeline import _ensure_style_bible_in_prompt, optimize_prompt, run_pre_production_async
+    from app.tools.reference_prep import generate_anchor_with_nanobanana
+
+    style_bible = "1980s Japanese cel sakuga hand-drawn 2D anime with bold ink outlines, painted gouache backgrounds, and 35mm cel grain"
+
+    # 1. Deterministic guarantee prepends style when omitted on Shot 2, avoids duplicate when already present
+    shot2_raw = "Medium tracking shot of the hero sprinting across neon rooftops in heavy rain."
+    guaranteed = _ensure_style_bible_in_prompt(shot2_raw, style_bible)
+    assert "1980s Japanese cel sakuga" in guaranteed
+    assert shot2_raw in guaranteed
+    assert _ensure_style_bible_in_prompt(guaranteed, style_bible) == guaranteed
+
+    # 2. Storyboarder dict output populates state.style_bible
+    sb_payload = json.dumps({
+        "style_bible": style_bible,
+        "scenes": [
+            {"scene_number": 1, "duration_sec": 6, "description": "Hero stands on rooftop", "camera_angle": "wide", "mode_override": "reference"},
+            {"scene_number": 2, "duration_sec": 8, "description": "Hero leaps across alley", "camera_angle": "tracking", "mode_override": "reference"},
+        ],
+    })
+    state = PipelineState(original_intent="1980s cel sakuga anime rooftop chase", mode="reference", num_shots=2)
+    with patch("app.agents.pipeline.run_adk_agent", new=AsyncMock(side_effect=["Screenplay draft", sb_payload])):
+        res = await run_pre_production_async(state, client=MagicMock())
+    assert res.style_bible == style_bible
+    assert len(res.storyboard) == 2
+
+    # 3. optimize_prompt enforces style_bible even if the LLM drops it on Shot 2
+    with patch("app.agents.pipeline.run_adk_agent", new=AsyncMock(return_value="Smooth tracking shot of hero leaping across rain-slicked alley.")):
+        opt = await optimize_prompt(raw_prompt="Hero leaps across alley", style_bible=style_bible, client=MagicMock())
+    assert "1980s Japanese cel sakuga" in opt
+
+    # 4. Nano Banana anchor generation respects style_bible instead of hardcoding photorealistic
+    captured_prompts = []
+    def _fake_nb(contents, aspect_ratio="1:1", client=None):
+        captured_prompts.append(" ".join(str(c) for c in contents))
+        return b"fake_png_bytes"
+
+    with patch("app.tools.reference_prep._call_nanobanana_image", side_effect=_fake_nb):
+        generate_anchor_with_nanobanana("Hero Pilot", "red flight jacket", category="character", style_bible=style_bible)
+    assert captured_prompts
+    assert "1980s Japanese cel sakuga" in captured_prompts[0]
+    assert "photorealistic canonical" not in captured_prompts[0]

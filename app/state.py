@@ -107,6 +107,7 @@ class PipelineState(BaseModel):
     auto_director_review: bool = True
     preprocessed_reference_metadata: List[Dict[str, Any]] = Field(default_factory=list)
     asset_library: List[ReferenceAsset] = Field(default_factory=list)
+    style_bible: Optional[str] = None
     screenplay_draft: Optional[str] = None
     storyboard: List[StoryboardEntry] = Field(default_factory=list)
     shots: List[VideoShot] = Field(default_factory=list)

@@ -807,6 +807,7 @@ async def run_adk_pipeline_background(adk_session: Session):
                         asset_library=a_lib,
                         edl=edl_ser,
                         director_review_report=pipeline_state.director_review_report,
+                        style_bible=pipeline_state.style_bible,
                     )
                 )
             except Exception as auto_err:
@@ -941,6 +942,7 @@ async def run_adk_pipeline_background(adk_session: Session):
                 asset_library=asset_lib_serialized,
                 edl=edl_serialized,
                 director_review_report=pipeline_state.director_review_report,
+                style_bible=pipeline_state.style_bible,
             )
             if saved_entry.get("stitched_video_url"):
                 result_summary["stitched_video"] = saved_entry["stitched_video_url"]
@@ -1038,13 +1040,17 @@ async def run_shot_regenerate_background(adk_session: Session):
     try:
         client = get_genai_client()
         raw_shots: List[Dict[str, Any]] = list(state_dict.get("shots") or [])
-        if not raw_shots:
+        saved_style_bible: Optional[str] = state_dict.get("style_bible")
+        if not raw_shots or not saved_style_bible:
             saved = await asyncio.to_thread(get_saved_runs, OUTPUT_DIR)
             matched = next((r for r in saved if r.get("run_id") == target_run_id), None)
             if matched:
-                raw_shots = list(matched.get("shots") or [])
+                if not raw_shots:
+                    raw_shots = list(matched.get("shots") or [])
                 if not state_dict.get("original_intent"):
                     state_dict["original_intent"] = matched.get("original_intent", "")
+                if not saved_style_bible:
+                    saved_style_bible = matched.get("style_bible")
 
         video_shots: List[VideoShot] = []
         for idx, sm in enumerate(raw_shots):
@@ -1110,6 +1116,7 @@ async def run_shot_regenerate_background(adk_session: Session):
             tts_style=state_dict.get("tts_style") or "",
             reference_assets_b64=state_dict.get("reference_assets_b64") or [],
             reference_audio_b64=state_dict.get("reference_audio_b64") or [],
+            style_bible=saved_style_bible,
             shots=video_shots,
         )
 
@@ -1777,6 +1784,7 @@ async def resume_pipeline_endpoint(req: ResumePipelineRequest):
             voice_transcript=initial_state["voice_transcript"],
             asset_library=restored_assets,
             reference_assets_b64=[a.image_b64 for a in restored_assets if a.image_b64][:6],
+            style_bible=matched.get("style_bible"),
             shots=restored_shots,
         )
 
@@ -1819,6 +1827,7 @@ async def resume_pipeline_endpoint(req: ResumePipelineRequest):
                         asset_library=a_snap,
                         edl=[it.model_dump() for it in (ps.edl or [])],
                         director_review_report=ps.director_review_report,
+                        style_bible=ps.style_bible,
                     )
                 )
 
@@ -1866,6 +1875,7 @@ async def resume_pipeline_endpoint(req: ResumePipelineRequest):
                 asset_library=a_final,
                 edl=edl_final,
                 director_review_report=ps.director_review_report,
+                style_bible=ps.style_bible,
             )
             res_summary = {
                 "status": "completed",

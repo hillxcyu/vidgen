@@ -118,6 +118,7 @@ def save_run(
     asset_library: Optional[List[Dict[str, Any]]] = None,
     edl: Optional[List[Dict[str, Any]]] = None,
     director_review_report: Optional[Dict[str, Any]] = None,
+    style_bible: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Saves a run (or incremental autosave checkpoint) to GCS and updates manifest index."""
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -209,6 +210,7 @@ def save_run(
         "resolution": resolution,
         "duration": duration,
         "voice_transcript": voice_transcript,
+        "style_bible": style_bible,
         "stitched_video_path": stitched_video_path,
         "stitched_video_url": gcs_urls.get("stitched_video_url", f"/output/{os.path.basename(stitched_video_path)}" if stitched_video_path else None),
         "reference_anchor_url": gcs_urls.get("reference_anchor_url"),

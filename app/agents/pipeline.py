@@ -525,6 +525,27 @@ def split_voice_transcript_across_shots(
     return grouped
 
 
+def _ensure_style_bible_in_prompt(prompt: str, style_bible: Optional[str]) -> str:
+    """Guarantees the project's locked visual style directive is present in every shot prompt."""
+    if not style_bible or not str(style_bible).strip():
+        return prompt
+    sb = str(style_bible).strip().rstrip(".")
+    p = (prompt or "").strip()
+    if not p:
+        return sb + "."
+    # Check if at least half of the distinctive style tokens (>=4 chars) are already woven into the prompt
+    stop = {"with", "from", "that", "this", "every", "shot", "must", "style", "visual", "render", "look", "film", "lighting", "color", "palette"}
+    tokens = [t for t in re.findall(r"[a-z0-9]{4,}", sb.lower()) if t not in stop]
+    p_low = p.lower()
+    if tokens:
+        matched = sum(1 for t in set(tokens) if t in p_low)
+        if matched >= max(2, int(len(set(tokens)) * 0.55)):
+            return p
+    elif sb.lower() in p_low:
+        return p
+    return f"{sb}. {p}"
+
+
 async def optimize_prompt(
     raw_prompt: str,
     voice_transcript: Optional[str] = None,
@@ -533,6 +554,7 @@ async def optimize_prompt(
     is_r2v_shot: bool = False,
     is_i2v_shot: bool = False,
     detected_issues: Optional[List[str]] = None,
+    style_bible: Optional[str] = None,
     session_service: Optional[InMemorySessionService] = None,
     session_id: Optional[str] = None,
     client: Optional[genai.Client] = None
@@ -566,11 +588,17 @@ async def optimize_prompt(
         "Open immediately on Frame 0 inside the rich target environment described in the shot—NEVER depict, mention, or transition/dissolve out of a white studio backdrop."
         if is_r2v_shot else ""
     )
+    style_context = (
+        f"\nLOCKED PROJECT STYLE BIBLE (MANDATORY ON EVERY SHOT): '{style_bible.strip()}'.\n"
+        "STRICT STYLE CONTINUITY RULE: Every shot is generated independently — you MUST explicitly include this exact visual medium, rendering aesthetic, linework/texture, and color palette inside the optimized prompt. "
+        "NEVER drift into live-action photorealism or 3D CGI if the Style Bible specifies 2D cel animation/illustration (or vice versa)."
+        if style_bible and str(style_bible).strip() else ""
+    )
 
     full_prompt = (
-        f"Raw Shot Description: '{raw_prompt}'.{feedback_context}{remedy_context}{transcript_context}{extend_context}{i2v_context}{r2v_context}\n"
+        f"Raw Shot Description: '{raw_prompt}'.{style_context}{feedback_context}{remedy_context}{transcript_context}{extend_context}{i2v_context}{r2v_context}\n"
         "Generate an enhanced, highly-detailed cinematic prompt optimized for Gemini Omni Flash video generation. "
-        "Keep it concise, under 65 words, focusing on lighting, continuous camera motion, visual clarity, and object persistence. "
+        "Keep it concise, under 75 words, focusing on the locked visual style, lighting, continuous camera motion, visual clarity, and object persistence. "
         "Include 'The camera movement itself is completely silent.' and ensure full edge-to-edge framing with zero letterbox bars. "
         "STRICT BRAND & META RULE: NEVER invent third-party brand names (such as Nike, Adidas, ASICS, Apple, etc.) unless explicitly present in the Raw Shot Description, and NEVER output word-count annotations like '(49 words)'. "
         "STRICT SINGLE-SHOT RULE: The clip MUST be a single, continuous, uninterrupted camera take. Explicitly specify a single continuous camera motion (e.g. 'continuous single take', 'smooth tracking shot') and strictly forbid internal cuts, scene switches, jump cuts, or multi-angle edits."
@@ -593,9 +621,10 @@ async def optimize_prompt(
                 optimized = re.sub(r"\*?\*?Transferring control back to[^\n]*", "", optimized).strip()
                 optimized = re.sub(r"Transferred control back to[^\n]*", "", optimized).strip()
             optimized = re.sub(r"\s*\*?\(\d+\s*words?\)\*?", "", optimized, flags=re.IGNORECASE).strip()
-        return optimized if optimized else raw_prompt
+        final_prompt = optimized if optimized else raw_prompt
+        return _ensure_style_bible_in_prompt(final_prompt, style_bible)
     except Exception:
-        return raw_prompt
+        return _ensure_style_bible_in_prompt(raw_prompt, style_bible)
 
 
 async def audit_prompt_health(
@@ -1280,37 +1309,47 @@ async def run_pre_production_async(
                     f"(1 to 8 scenes) whose individual 'duration_sec' values (each integer 4 to 15 seconds) sum to approximately {int(state.target_total_duration)} seconds.\n\n"
                 )
                 sb_return_line = (
-                    f"Return ONLY a JSON list of scenes (typically 1 to 8 items), where each item has keys: "
-                    f"'scene_number' (int 1 to N), 'duration_sec' (int 4 to 15), 'description' (str), 'camera_angle' (str), 'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
+                    "Return ONLY a JSON object with keys:\n"
+                    "- 'style_bible' (str): A concise 1-2 sentence LOCKED visual style directive capturing the exact visual medium/art style (e.g., '1980s Japanese cel sakuga 2D animation with hand-inked outlines, painted gouache backgrounds, and 35mm cel grain' or '35mm anamorphic live-action cinema'), color palette, lighting mood, and texture that MUST apply identically to EVERY shot.\n"
+                    "- 'scenes' (list of 1 to 8 objects), where each scene has keys: "
+                    f"'scene_number' (int 1 to N), 'duration_sec' (int 4 to 15), 'description' (str — explicitly preserving the style_bible medium/aesthetic), 'camera_angle' (str), 'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
                 )
             else:
                 sb_header = (
                     f"You are the StoryboarderAgent. Convert the following screenplay into a structured {state.num_shots}-scene video storyboard with custom quality evaluation criteria for each scene.\n\n"
                 )
                 sb_return_line = (
-                    f"Return ONLY a JSON list of {state.num_shots} items, where each item has keys: "
-                    f"'scene_number' (int 1 to N), 'duration_sec' (int 4 to 15, default {int(state.duration or 10)}), 'description' (str), 'camera_angle' (str), 'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
+                    "Return ONLY a JSON object with keys:\n"
+                    "- 'style_bible' (str): A concise 1-2 sentence LOCKED visual style directive capturing the exact visual medium/art style, color palette, lighting mood, and texture that MUST apply identically to EVERY shot.\n"
+                    f"- 'scenes' (list of {state.num_shots} objects), where each scene has keys: "
+                    f"'scene_number' (int 1 to N), 'duration_sec' (int 4 to 15, default {int(state.duration or 10)}), 'description' (str — explicitly preserving the style_bible medium/aesthetic), 'camera_angle' (str), 'spoken_dialogue' (str or null), 'evaluation_criteria' (str){mode_override_key_hint}."
                 )
 
             storyboard_prompt = (
                 f"{sb_header}"
                 f"SCREENPLAY:\n{screenplay_text}{transcript_ctx}{extend_mode_ctx}{hybrid_mode_ctx}{r2v_anchor_ctx}{pacing_ctx}\n\n"
+                "CRITICAL STYLE BIBLE RULE: Extract the project's exact visual style, medium, rendering technique, and palette into 'style_bible' and maintain it consistently across EVERY scene (not just Scene 1).\n"
                 "CRITICAL TRANSCRIPT SEGMENTATION RULE: If a Voice Transcript is provided, split it chronologically across the scenes so spoken lines finish cleanly inside each shot's duration.\n"
                 f"{sb_return_line}"
             )
             text = await run_adk_agent(storyboarder, storyboard_prompt, client=client)
             raw_json_str = (text or "").strip()
-            fence_match = re.search(r"```(?:json)?\s*(\[.*?\]|\{.*?\})\s*```", raw_json_str, re.DOTALL | re.IGNORECASE)
+            fence_match = re.search(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", raw_json_str, re.DOTALL | re.IGNORECASE)
             if fence_match:
                 raw_json_str = fence_match.group(1).strip()
             else:
-                arr_start = raw_json_str.find("[")
-                arr_end = raw_json_str.rfind("]")
-                if arr_start != -1 and arr_end > arr_start:
+                obj_start, obj_end = raw_json_str.find("{"), raw_json_str.rfind("}")
+                arr_start, arr_end = raw_json_str.find("["), raw_json_str.rfind("]")
+                if obj_start != -1 and obj_end > obj_start and (arr_start == -1 or obj_start < arr_start):
+                    raw_json_str = raw_json_str[obj_start : obj_end + 1].strip()
+                elif arr_start != -1 and arr_end > arr_start:
                     raw_json_str = raw_json_str[arr_start : arr_end + 1].strip()
 
             parsed_json = json.loads(raw_json_str)
             if isinstance(parsed_json, dict):
+                sb_style = parsed_json.get("style_bible") or parsed_json.get("visual_style")
+                if isinstance(sb_style, str) and sb_style.strip():
+                    state.style_bible = sb_style.strip()
                 raw_storyboard = (
                     parsed_json.get("scenes")
                     or parsed_json.get("storyboard")
@@ -1547,6 +1586,9 @@ async def _execute_single_shot(
     detected_issues: Optional[List[str]] = None
     max_attempts = state.max_attempts or 2
     effective_eval_criteria = shot.evaluation_criteria or ""
+    if state.style_bible and str(state.style_bible).strip():
+        style_crit = f"LOCKED PROJECT STYLE BIBLE (MUST match identically — penalize medium or style drift): {state.style_bible.strip()}"
+        effective_eval_criteria = f"{style_crit}\n{effective_eval_criteria}".strip()
     if shot.edit_goal and shot.edit_goal.strip():
         goal_line = f"USER EDIT GOAL (MUST SATISFY): {shot.edit_goal.strip()}"
         effective_eval_criteria = f"{goal_line}\n{effective_eval_criteria}".strip()
@@ -1605,6 +1647,7 @@ async def _execute_single_shot(
             is_r2v_shot=is_r2v_shot,
             is_i2v_shot=is_i2v_shot,
             detected_issues=detected_issues,
+            style_bible=state.style_bible,
             client=client,
         )
         state.log_event(
@@ -1662,7 +1705,7 @@ async def _execute_single_shot(
                 "state": state.model_dump(),
             })
         if not is_healthy:
-            optimized_shot_prompt = shot.prompt
+            optimized_shot_prompt = _ensure_style_bible_in_prompt(shot.prompt, state.style_bible)
 
         if is_stopped and is_stopped():
             break
