@@ -33,7 +33,7 @@ from app.tools.video_parser import create_agentic_video_part
 
 
 def _clamp_edl_item(item: EditDecisionItem, raw_dur: float) -> EditDecisionItem:
-    """Safely clamps trim_start_sec and trim_end_sec to valid clip bounds."""
+    """Safely clamps trim_start_sec, trim_end_sec, and audio_offset_sec to valid clip bounds."""
     dur = max(1.0, float(raw_dur or item.raw_duration_sec or 10.0))
     start = max(0.0, min(float(item.trim_start_sec or 0.0), max(0.0, dur - 1.5)))
     end_raw = dur if item.trim_end_sec is None else float(item.trim_end_sec)
@@ -43,10 +43,15 @@ def _clamp_edl_item(item: EditDecisionItem, raw_dur: float) -> EditDecisionItem:
     if start >= end:
         start = 0.0
         end = dur
+    audio_offset = max(-1.5, min(1.5, float(getattr(item, "audio_offset_sec", 0.0) or 0.0)))
     item.raw_duration_sec = round(dur, 2)
     item.trim_start_sec = round(start, 2)
     item.trim_end_sec = round(end, 2)
+    item.audio_offset_sec = round(audio_offset, 2)
     return item
+
+
+clamp_edl_item = _clamp_edl_item
 
 
 def build_default_edl(state: PipelineState) -> List[EditDecisionItem]:
@@ -94,6 +99,7 @@ def build_editor_edl_schema() -> types.Schema:
                         "trim_start_sec": types.Schema(type=types.Type.NUMBER),
                         "trim_end_sec": types.Schema(type=types.Type.NUMBER),
                         "transition_out": types.Schema(type=types.Type.STRING),
+                        "audio_offset_sec": types.Schema(type=types.Type.NUMBER),
                         "action": types.Schema(type=types.Type.STRING),
                         "editor_note": types.Schema(type=types.Type.STRING),
                     },
@@ -199,7 +205,10 @@ async def run_editor_agent_async(
         "2. NEVER cut off spoken dialogue mid-word. Leave at least 2.0s per clip.\n"
         "3. Only reorder/swap clips if swapping genuinely improves storytelling flow; otherwise preserve 1..N order.\n"
         "4. transition_out must be one of: 'hard_cut', 'crossfade_80ms', or 'none' (for the final clip).\n"
-        "5. action should be a concise uppercase tag like 'KEEP', 'TRIM_IN', 'TRIM_OUT', 'TRIM_BOTH', or 'SWAP_AND_TRIM'.\n"
+        "5. Optional audio_offset_sec (-0.8 to +0.8, default 0.0) enables natural J-cuts and L-cuts across seams: "
+        "negative values (e.g. -0.5) start the NEXT clip's audio early before the visual cut (J-cut), while positive values "
+        "(e.g. +0.5) let the CURRENT clip's audio trail smoothly across the cut onto the next shot (L-cut). Use 0.0 for the final clip.\n"
+        "6. action should be a concise uppercase tag like 'KEEP', 'TRIM_IN', 'TRIM_OUT', 'TRIM_BOTH', 'J_CUT', 'L_CUT', or 'SWAP_AND_TRIM'.\n"
         "Return strict JSON matching the schema."
     )
     contents.insert(0, editor_prompt)
@@ -239,6 +248,7 @@ async def run_editor_agent_async(
                 trim_end_sec=float(entry.get("trim_end_sec", dur_map.get(s_idx, 10.0))),
                 raw_duration_sec=dur_map.get(s_idx, 10.0),
                 transition_out=trans,  # type: ignore[arg-type]
+                audio_offset_sec=float(entry.get("audio_offset_sec") or 0.0),
                 action=str(entry.get("action") or "KEEP").strip(),
                 editor_note=str(entry.get("editor_note") or "").strip(),
             )
@@ -254,6 +264,7 @@ async def run_editor_agent_async(
             it.order = pos
             if pos == len(cleaned):
                 it.transition_out = "none"
+                it.audio_offset_sec = 0.0
         return cleaned, summary
     except Exception as err:
         return default_edl, f"EditorAgent used default assembly cut (fallback: {err})"
