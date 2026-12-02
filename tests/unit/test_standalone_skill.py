@@ -189,7 +189,7 @@ def test_omni_direct_and_end_to_end_workflow_mocked(tmp_path: Path, monkeypatch)
 
     assert omni_direct.DirectConfig.VIDEO_GEN_MODEL == "gemini-omni-1.2-flash"
     assert omni_direct.DirectConfig.VIDEO_EXTEND_MODEL == "gemini-omni-1.2-flash"
-    assert omni_direct.DirectConfig.ORCHESTRATOR_MODEL == "gemini-3.8-flash"
+    assert omni_direct.DirectConfig.ORCHESTRATOR_MODEL == "gemini-4-hydrogen"
 
     # Verify control string strips # References and Character A when <FIRST_FRAME> or <VIDEO_0> is present
     ctrl_i2v = omni_direct.build_omni_control_string(
@@ -227,7 +227,7 @@ def test_omni_direct_and_end_to_end_workflow_mocked(tmp_path: Path, monkeypatch)
 
     class _FakeModels:
         def generate_content(self, *, model: str, contents: Any, config: Any = None):
-            assert model == "gemini-3.8-flash"
+            assert model == "gemini-4-hydrogen"
             schema = getattr(config, "response_schema", None)
             usage = SimpleNamespace(tool_use_prompt_token_count=3210, prompt_token_count=512)
             if schema is None:
