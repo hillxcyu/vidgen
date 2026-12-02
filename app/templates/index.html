@@ -319,40 +319,27 @@
     <!-- ZONE 2: CENTER STAGE — GREENLIGHT GATE + PROGRAM MONITOR + NLE EDITOR + LIVE SHOT CARDS -->
     <main class="flex-1 flex flex-col min-w-0 min-h-0 bg-[var(--content)] overflow-y-auto p-4 space-y-4">
 
-      <!-- Interactive Pre-Vis Greenlight Approval Panel -->
-      <section id="greenlightPanel" class="hidden rounded-xl border-2 border-[var(--warning)] bg-[var(--card)] p-4 space-y-4 shadow-xl shrink-0">
-        <div class="flex items-center justify-between gap-2 flex-wrap border-b border-[var(--card-border)] pb-3">
-          <div class="space-y-0.5">
-            <div class="flex items-center gap-2">
-              <span class="text-sm font-bold text-[var(--warning)]">🎬 Pre-Vis Greenlight Gate</span>
-              <span class="text-[11px] px-2 py-0.5 rounded-full bg-[var(--warning)]/15 border border-[var(--warning)] text-[var(--warning)] font-mono">AWAITING APPROVAL</span>
-            </div>
-            <p class="text-xs text-[var(--muted)]">Review and tweak your Style Bible, Storyboard Blocking/Lighting, and Nano Banana Anchors before rolling cameras.</p>
+      <!-- Slim Sticky Pre-Vis Greenlight Bar (In-Place Storyboard Mode) -->
+      <section id="greenlightPanel" class="hidden sticky top-0 z-30 rounded-xl border border-[var(--warning)]/80 bg-[var(--card)]/95 backdrop-blur-md px-4 py-3 space-y-2.5 shadow-xl shrink-0">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-2 flex-wrap min-w-0">
+            <span class="text-sm font-bold text-[var(--warning)]">🎬 Pre-Vis Storyboard</span>
+            <span class="text-[11px] px-2 py-0.5 rounded-full bg-[var(--warning)]/15 border border-[var(--warning)] text-[var(--warning)] font-mono">AWAITING GREENLIGHT</span>
+            <span id="greenlightRuntimeBadge" class="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg)] border border-[var(--card-border)] text-[var(--muted)] font-mono">—</span>
+            <span class="text-xs text-[var(--muted)] hidden md:inline">Edit shots inline below · Click any shot to inspect/regenerate its anchors in the Assets tab →</span>
           </div>
-          <button id="btnGreenlightRoll" type="button" onclick="greenlightAndRoll()" class="px-4 py-2 rounded-xl bg-[var(--success)] text-black text-xs font-bold hover:opacity-90 transition cursor-pointer shadow">
+          <button id="btnGreenlightRoll" type="button" onclick="greenlightAndRoll()" class="px-4 py-1.5 rounded-lg bg-[var(--success)] text-black text-xs font-bold hover:opacity-90 transition cursor-pointer shadow shrink-0">
             🎬 Greenlight &amp; Roll Cameras
           </button>
         </div>
-
-        <div>
-          <label for="greenlightStyleBible" class="block text-xs font-semibold text-[var(--primary)] mb-1">Project Style Bible (Visual Look, Palette, Lens &amp; Medium Lock)</label>
-          <textarea id="greenlightStyleBible" rows="2" oninput="studio.styleBible = this.value" class="w-full rounded-lg bg-[var(--bg)] border border-[var(--card-border)] p-2.5 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="e.g. Anamorphic 35mm film, warm golden hour tungsten key, deep teal shadows..."></textarea>
-        </div>
-
-        <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
-          <div class="xl:col-span-7 space-y-2">
-            <div class="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">Editable Storyboard &amp; Blocking</div>
-            <div id="greenlightShotsList" class="space-y-2 max-h-[340px] overflow-y-auto pr-1"></div>
-          </div>
-          <div class="xl:col-span-5 space-y-2">
-            <div class="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">Nano Banana Anchors &amp; Location Plates</div>
-            <div id="greenlightAssetsGrid" class="grid grid-cols-2 gap-2 max-h-[340px] overflow-y-auto pr-1"></div>
-          </div>
+        <div class="flex items-start gap-2">
+          <label for="greenlightStyleBible" class="text-[11px] font-semibold text-[var(--primary)] whitespace-nowrap pt-1.5">Style Bible</label>
+          <textarea id="greenlightStyleBible" rows="2" oninput="studio.styleBible = this.value" class="flex-1 rounded-lg bg-[var(--bg)] border border-[var(--card-border)] px-2.5 py-1.5 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="e.g. 1980s Japanese cel sakuga 2D anime, hand-inked outlines, painted gouache backgrounds, 35mm cel grain..."></textarea>
         </div>
       </section>
 
       <!-- Program Monitor & Interactive NLE Timeline -->
-      <section class="rounded-xl border border-[var(--card-border)] bg-[var(--card)] overflow-hidden shrink-0">
+      <section id="programMonitorSection" class="rounded-xl border border-[var(--card-border)] bg-[var(--card)] overflow-hidden shrink-0">
         <div class="px-4 py-2 border-b border-[var(--card-border)] flex items-center justify-between gap-2 flex-wrap">
           <div class="flex items-center gap-2 min-w-0">
             <span class="font-semibold text-sm">Program Monitor</span>
@@ -795,13 +782,14 @@
 
       // Build unified asset list (prefer planned assetLibrary; fallback to uploaded refMeta)
       const allAssets = (studio.assetLibrary && studio.assetLibrary.length)
-        ? studio.assetLibrary.map(a => ({
+        ? studio.assetLibrary.map((a, libIdx) => ({
             asset_id: a.asset_id,
             label: a.label || a.asset_id,
             category: a.category || "character",
             source: a.source || "nano_banana_generated",
             derived_from: a.derived_from_asset_id || null,
             preview_url: a.preview_url || a.image_b64 || "",
+            libIdx,
           }))
         : studio.refMeta.map((m, idx) => ({
             asset_id: `ref_${idx + 1}`,
@@ -851,6 +839,7 @@
               <span class="text-[var(--muted)] truncate">${escapeHtml(m.category)}</span>
             </div>
             ${m.derived_from ? `<div class="text-[10px] text-[var(--primary)] truncate">Locked to: ${escapeHtml(m.derived_from)}</div>` : ""}
+            ${m.libIdx != null ? `<button type="button" onclick="regenerateAnchor(${m.libIdx}, this)" class="w-full py-1 rounded border border-[var(--primary)]/60 text-[var(--primary)] hover:bg-[var(--primary)] hover:text-white font-semibold text-[10px] cursor-pointer transition">↻ Regenerate</button>` : ""}
           </div>`;
       }).join("");
     }
@@ -1212,10 +1201,11 @@
           });
         }
         setStageProgress(2);
-        setMasterPlaceholder("Pre-Vis Ready — Awaiting Greenlight", "Review Style Bible, Storyboard & Anchors above, then click 'Greenlight & Roll Cameras'.");
+        switchRightTab("assets");
+        setMasterPlaceholder("Pre-Vis Ready — Awaiting Greenlight", "Review Style Bible & Shot Cards below, then click 'Greenlight & Roll Cameras'.");
         renderStudio();
         loadSavedRuns();
-        showToast("Pre-Vis ready! Approve or edit before rolling cameras.");
+        showToast("Pre-Vis ready! Edit cards inline or regenerate anchors in the Assets tab.");
       } else if (action === "REGENERATE_SHOT_START") {
         const sh = ensureShotCard(d.shot_index || 1);
         sh.is_remaking = true;
@@ -1422,65 +1412,23 @@
     // ======================== PRE-VIS GREENLIGHT & CONFORM ========================
     function renderGreenlightPanel() {
       const panel = document.getElementById("greenlightPanel");
+      const monitor = document.getElementById("programMonitorSection");
       if (!panel) return;
       if (!studio.awaitingGreenlight) {
         panel.classList.add("hidden");
+        if (monitor) monitor.classList.remove("hidden");
         return;
       }
       panel.classList.remove("hidden");
+      if (monitor) monitor.classList.add("hidden");
       const sbEl = document.getElementById("greenlightStyleBible");
       if (sbEl && document.activeElement !== sbEl) {
         sbEl.value = studio.styleBible || "";
       }
-
-      const shotsEl = document.getElementById("greenlightShotsList");
-      if (shotsEl) {
-        if (!studio.shots.length) {
-          shotsEl.innerHTML = `<div class="p-3 rounded-lg bg-[var(--bg)] border border-[var(--card-border)] text-xs text-[var(--muted)]">No storyboard shots loaded.</div>`;
-        } else {
-          shotsEl.innerHTML = studio.shots.map((s, idx) => `
-            <div class="p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--card-border)] space-y-2 text-xs">
-              <div class="flex items-center justify-between gap-2 flex-wrap">
-                <div class="flex items-center gap-1.5">
-                  <span class="font-bold text-[var(--primary)]">Shot #${s.shot_index}</span>
-                  <span class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono text-[10px]">${escapeHtml(s.mode_override || "reference")}</span>
-                  ${s.location_id ? `<span class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--success)]/50 text-[var(--success)] font-mono text-[10px]">📍 ${escapeHtml(s.location_id)}</span>` : ""}
-                </div>
-                <label class="flex items-center gap-1 text-[11px] text-[var(--muted)]">
-                  <span>Duration (s)</span>
-                  <input type="number" min="4" max="15" step="1" value="${Math.round(Number(s.duration_sec || s.raw_duration_sec || 10))}" onchange="updateGreenlightShotField(${idx}, 'duration_sec', Number(this.value))" class="w-14 rounded bg-[var(--card)] border border-[var(--card-border)] px-1.5 py-0.5 text-center font-mono text-[var(--fg)]" />
-                </label>
-              </div>
-              <textarea rows="2" oninput="updateGreenlightShotField(${idx}, 'description', this.value)" class="w-full rounded bg-[var(--card)] border border-[var(--card-border)] p-2 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Scene description...">${escapeHtml(s.screenwriting || s.prompt || "")}</textarea>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                <input type="text" value="${escapeHtml(s.screen_direction || "")}" oninput="updateGreenlightShotField(${idx}, 'screen_direction', this.value)" class="rounded bg-[var(--card)] border border-[var(--card-border)] px-2 py-1 text-[11px] text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Screen direction (e.g. ⇄ L→R, facing right)" />
-                <input type="text" value="${escapeHtml(s.lighting_lens_note || "")}" oninput="updateGreenlightShotField(${idx}, 'lighting_lens_note', this.value)" class="rounded bg-[var(--card)] border border-[var(--card-border)] px-2 py-1 text-[11px] text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="Lighting / lens (e.g. warm key, 35mm f/2)" />
-              </div>
-            </div>`).join("");
-        }
-      }
-
-      const assetsEl = document.getElementById("greenlightAssetsGrid");
-      if (assetsEl) {
-        if (!studio.assetLibrary || !studio.assetLibrary.length) {
-          assetsEl.innerHTML = `<div class="col-span-2 p-3 rounded-lg bg-[var(--bg)] border border-[var(--card-border)] text-xs text-[var(--muted)]">No Nano Banana anchors planned yet.</div>`;
-        } else {
-          assetsEl.innerHTML = studio.assetLibrary.map((a, idx) => {
-            const imgSrc = a.preview_url || a.image_b64 || "";
-            const isLoc = a.category === "environment";
-            return `
-              <div class="p-2 rounded-lg bg-[var(--bg)] border border-[var(--card-border)] space-y-1.5 text-xs">
-                ${imgSrc ? `<img src="${escapeHtml(imgSrc)}" class="w-full h-24 object-contain rounded bg-white border border-[var(--card-border)]" />` : `<div class="w-full h-24 rounded bg-[var(--card)] border border-[var(--card-border)] flex items-center justify-center text-[var(--muted)]">${escapeHtml(a.category || "asset")}</div>`}
-                <div class="flex items-center justify-between gap-1">
-                  <span class="font-semibold truncate" title="${escapeHtml(a.label || a.asset_id)}">${escapeHtml(a.label || a.asset_id)}</span>
-                  <span class="px-1 py-0 rounded font-mono text-[9px] border ${isLoc ? "border-[var(--success)]/60 text-[var(--success)]" : "border-[var(--card-border)] text-[var(--muted)]"}">${isLoc ? "LOCATION" : escapeHtml(a.category || "anchor")}</span>
-                </div>
-                <button type="button" onclick="regenerateAnchor(${idx}, this)" class="w-full py-1 rounded border border-[var(--primary)]/70 text-[var(--primary)] hover:bg-[var(--primary)] hover:text-white font-semibold text-[11px] cursor-pointer transition">
-                  ↻ Regenerate
-                </button>
-              </div>`;
-          }).join("");
-        }
+      const rtBadge = document.getElementById("greenlightRuntimeBadge");
+      if (rtBadge) {
+        const totalSec = studio.shots.reduce((acc, s) => acc + Math.round(Number(s.duration_sec || s.raw_duration_sec || 10)), 0);
+        rtBadge.textContent = `${studio.shots.length} shots · ~${totalSec}s`;
       }
     }
 
@@ -2058,10 +2006,11 @@
         grid.innerHTML = `<div class="rounded-xl border border-[var(--card-border)] bg-[var(--card)] p-4 text-xs text-[var(--muted)]">Waiting for Auto-Director storyboard...</div>`;
         return;
       }
-      grid.innerHTML = studio.shots.map(s => {
+      grid.innerHTML = studio.shots.map((s, sIdx) => {
         const edlItem = studio.edl.find(e => e.shot_index === s.shot_index);
         const isSelected = studio.selectedShotIndex === s.shot_index;
         const usedCount = Array.isArray(s.asset_ids) ? s.asset_ids.length : 0;
+        const isPrevisCard = Boolean(studio.awaitingGreenlight && !s.video_url);
         const stageIdx = { script: 1, prompt: 2, render: 3, rater: 4 }[s.live_stage] || 4;
         const stepPill = (idx, label) => {
           const active = idx <= stageIdx;
@@ -2082,6 +2031,48 @@
               return `<div class="flex items-start justify-between gap-1.5 leading-snug"><span class="text-white/95"><span class="font-semibold text-white/70">${escapeHtml(ev.actor)}:</span> ${escapeHtml(ev.text)}</span><span class="px-1 py-0 rounded border font-mono text-[9px] shrink-0 ${tagCls}">[${escapeHtml(ev.source || "Auto")}]</span></div>`;
             }).join("")
           : `<div class="text-white/60">No shot events recorded yet.</div>`;
+
+        if (isPrevisCard) {
+          const lib = Array.isArray(studio.assetLibrary) ? studio.assetLibrary : [];
+          const assigned = (Array.isArray(s.asset_ids) && s.asset_ids.length)
+            ? lib.filter(a => s.asset_ids.includes(a.asset_id))
+            : lib.slice(0, 3);
+          const previsVisualHtml = assigned.length
+            ? `<div class="w-full aspect-video rounded-lg bg-[var(--bg)] border border-[var(--card-border)] p-2 flex items-center justify-center gap-2 overflow-hidden">
+                ${assigned.slice(0, 3).map(a => {
+                  const src = a.preview_url || a.image_b64 || "";
+                  const isLoc = a.category === "environment";
+                  return `<div class="flex-1 h-full flex flex-col items-center justify-center gap-1 min-w-0">
+                    ${src ? `<img src="${escapeHtml(src)}" class="w-full flex-1 min-h-0 object-contain rounded ${isLoc ? "bg-black/40" : "bg-white"} border border-[var(--card-border)]" />` : `<div class="w-full flex-1 rounded bg-[var(--card)] border border-[var(--card-border)] flex items-center justify-center text-[var(--muted)] text-[10px]">${escapeHtml(a.category || "asset")}</div>`}
+                    <span class="text-[10px] font-mono text-[var(--muted)] truncate max-w-full">${isLoc ? "📍 " : ""}${escapeHtml(a.label || a.asset_id)}</span>
+                  </div>`;
+                }).join("")}
+              </div>`
+            : `<div class="w-full aspect-video rounded-lg bg-[var(--bg)] border border-dashed border-[var(--warning)]/50 flex flex-col items-center justify-center gap-1 text-[var(--muted)]"><span class="font-semibold text-[var(--warning)]">Pre-Vis Slate · Shot #${s.shot_index}</span><span class="text-[11px]">Ready to roll on Greenlight</span></div>`;
+
+          return `
+            <article onclick="selectShot(${s.shot_index}, true)" class="rounded-xl border bg-[var(--card)] p-3 flex flex-col gap-2.5 text-xs cursor-pointer transition ${isSelected ? "clip-selected border-[var(--primary)]" : "border-[var(--warning)]/40 hover:border-[var(--warning)]"}">
+              <div class="flex items-center justify-between gap-1.5 flex-wrap">
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="font-bold text-[var(--fg)]">Shot #${s.shot_index}</span>
+                  <span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--primary)] text-[var(--primary)] font-mono text-[10px]">${escapeHtml(s.mode_override || "reference")}</span>
+                  ${s.location_id ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--success)]/50 text-[var(--success)] font-mono text-[10px]">📍 ${escapeHtml(s.location_id)}</span>` : ""}
+                  ${usedCount > 0 ? `<span class="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--card-border)] text-[var(--muted)] font-mono text-[10px]">Assets: ${usedCount}</span>` : ""}
+                </div>
+                <label onclick="event.stopPropagation()" class="flex items-center gap-1 text-[11px] text-[var(--muted)]">
+                  <span>Dur</span>
+                  <input type="number" min="4" max="15" step="1" value="${Math.round(Number(s.duration_sec || s.raw_duration_sec || 10))}" onchange="updateGreenlightShotField(${sIdx}, 'duration_sec', Number(this.value)); renderGreenlightPanel();" class="w-12 rounded bg-[var(--bg)] border border-[var(--card-border)] px-1 py-0.5 text-center font-mono text-[var(--fg)]" />
+                  <span>s</span>
+                </label>
+              </div>
+              ${previsVisualHtml}
+              <textarea onclick="event.stopPropagation()" rows="3" oninput="updateGreenlightShotField(${sIdx}, 'description', this.value)" class="w-full rounded-lg bg-[var(--bg)] border border-[var(--card-border)] p-2 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)] leading-relaxed" placeholder="Shot description / screenwriting...">${escapeHtml(s.screenwriting || s.prompt || "")}</textarea>
+              <div onclick="event.stopPropagation()" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <input type="text" value="${escapeHtml(s.screen_direction || "")}" oninput="updateGreenlightShotField(${sIdx}, 'screen_direction', this.value)" class="rounded bg-[var(--bg)] border border-[var(--card-border)] px-2 py-1 text-[11px] text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="⇄ Screen direction (e.g. L→R)" />
+                <input type="text" value="${escapeHtml(s.lighting_lens_note || "")}" oninput="updateGreenlightShotField(${sIdx}, 'lighting_lens_note', this.value)" class="rounded bg-[var(--bg)] border border-[var(--card-border)] px-2 py-1 text-[11px] text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="🎥 Lighting / lens (e.g. 35mm warm key)" />
+              </div>
+            </article>`;
+        }
 
         return `
           <article onclick="selectShot(${s.shot_index}, true)" class="rounded-xl border bg-[var(--card)] p-3 flex flex-col gap-2 text-xs cursor-pointer transition relative ${isRemaking ? "opacity-55 grayscale-[60%] border-[var(--warning)]/70" : (isSelected ? "clip-selected border-[var(--primary)]" : "border-[var(--card-border)] hover:border-[var(--primary)]/60")}">
