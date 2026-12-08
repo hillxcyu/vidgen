@@ -23,6 +23,7 @@ class Config:
     TPVG_AUDIO_INPUT_ENABLED: bool = os.getenv("VIDGEN_ENABLE_TPVG_AUDIO_INPUT", "false").lower() in ("1", "true", "yes")
     VIDEO_EXTEND_INPUT_SECONDS: float = float(os.getenv("VIDEO_EXTEND_INPUT_SECONDS", "5.0"))
     MEDIA_PROCESSING: str = os.getenv("MEDIA_PROCESSING", "agentic")
+    AVU_SKIP_STATIC_KEYFRAMES: bool = os.getenv("VIDGEN_AVU_SKIP_STATIC_KEYFRAMES", "true").lower() in ("1", "true", "yes")
     ORCHESTRATOR_TIMEOUT_MS: int = int(os.getenv("ORCHESTRATOR_TIMEOUT_MS", "120000"))
     RATER_TIMEOUT_MS: int = int(os.getenv("RATER_TIMEOUT_MS", "240000"))
     VIDEO_GEN_TIMEOUT_MS: int = int(os.getenv("VIDEO_GEN_TIMEOUT_MS", "600000"))

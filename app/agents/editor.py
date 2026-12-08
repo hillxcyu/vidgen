@@ -29,7 +29,7 @@ from app.state import (
     PipelineState,
 )
 from app.tools.stitcher import _video_stream_duration
-from app.tools.video_parser import create_agentic_video_part
+from app.tools.video_parser import create_agentic_video_part, resolve_avu_video_source
 
 
 def _clamp_edl_item(item: EditDecisionItem, raw_dur: float) -> EditDecisionItem:
@@ -186,10 +186,9 @@ async def run_editor_agent_async(
             f"score={s.quality_score}, issues={s.detected_genmedia_issues}, dialogue={s.spoken_dialogue!r}): {s.prompt}"
         )
         try:
-            with open(s.video_path, "rb") as fp:
-                vbytes = fp.read()
+            avu_uri, vbytes = resolve_avu_video_source(s.video_path, run_id=getattr(state, "run_id", None))
             contents.append(f"=== SHOT #{s.shot_index} ({dur:.2f}s) ===")
-            contents.append(create_agentic_video_part(s.video_path, video_bytes=vbytes))
+            contents.append(create_agentic_video_part(avu_uri or s.video_path, video_bytes=vbytes))
         except Exception:
             pass
 
@@ -277,7 +276,9 @@ async def run_director_final_review_async(
 ) -> DirectorReviewReport:
     """DirectorFinalReviewer: Watches the stitched master video and suggests cuts, remakes, or extensions."""
     master_path = stitched_video_path or state.stitched_video_path
-    if not master_path or not os.path.exists(master_path) or os.path.getsize(master_path) == 0:
+    avu_master_uri, master_bytes = resolve_avu_video_source(master_path, run_id=getattr(state, "run_id", None))
+    is_remote_uri = bool(avu_master_uri and (avu_master_uri.startswith("gs://") or "youtu" in avu_master_uri.lower()))
+    if not is_remote_uri and (not master_path or not os.path.exists(master_path) or os.path.getsize(master_path) == 0):
         return DirectorReviewReport(
             verdict="APPROVED",
             overall_score=0.9,
@@ -286,7 +287,9 @@ async def run_director_final_review_async(
         )
 
     cli = client or get_genai_client(timeout_ms=Config.RATER_TIMEOUT_MS)
-    master_dur = _video_stream_duration(master_path)
+    master_dur = _video_stream_duration(master_path) if (master_path and os.path.exists(master_path)) else sum(
+        float(s.duration_sec or 10.0) for s in state.shots
+    )
     edl_context = [it.model_dump() for it in (state.edl or build_default_edl(state))]
     shots_context = [
         {
@@ -299,9 +302,6 @@ async def run_director_final_review_async(
         }
         for s in state.shots
     ]
-
-    with open(master_path, "rb") as fp:
-        master_bytes = fp.read()
 
     review_prompt = (
         "You are the Executive Film Director reviewing the FINAL STITCHED MASTER VIDEO.\n"
@@ -326,7 +326,7 @@ async def run_director_final_review_async(
         resp = await asyncio.to_thread(
             cli.models.generate_content,
             model=Config.ORCHESTRATOR_MODEL,
-            contents=[review_prompt, create_agentic_video_part(master_path, video_bytes=master_bytes)],
+            contents=[review_prompt, create_agentic_video_part(avu_master_uri or master_path, video_bytes=master_bytes)],
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=build_director_review_schema(),

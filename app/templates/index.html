@@ -180,6 +180,32 @@
           </div>
         </div>
 
+        <!-- Reference Video / YouTube URL -> GA AVU Style Bible & Pacing Extractor -->
+        <div class="rounded-xl border border-[var(--card-border)] bg-[var(--bg)] p-3.5 space-y-2">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <span class="text-xs font-semibold">Reference Video → Auto Style Bible &amp; Pacing <span class="text-[10px] font-mono text-[var(--primary)]">(GA AVU)</span></span>
+            <span id="refVideoStyleStatus" class="text-[11px] text-[var(--muted)]">Paste YouTube / gs:// URL or upload MP4</span>
+          </div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <input id="refVideoUrlInput" type="text" class="flex-1 min-w-[200px] rounded-lg bg-[var(--card)] border border-[var(--card-border)] px-2.5 py-1.5 text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]" placeholder="https://www.youtube.com/watch?v=... or gs://bucket/ref.mp4" />
+            <label class="px-2.5 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--card-border)] hover:border-[var(--primary)] text-xs font-medium cursor-pointer shrink-0">
+              + MP4
+              <input id="refVideoFileInput" type="file" accept="video/mp4,video/*" class="hidden" onchange="handleRefVideoFileUpload(event)" />
+            </label>
+            <button id="btnExtractRefVideoStyle" type="button" onclick="extractStyleFromReferenceVideo()" class="px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] text-xs font-semibold hover:opacity-90 cursor-pointer shrink-0">
+              ✨ Extract Style
+            </button>
+          </div>
+          <div id="extractedStyleBiblePreview" class="hidden rounded-lg bg-[var(--card)] border border-[var(--primary)]/60 p-2 text-xs space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-[var(--primary)]">Locked Style Bible (from Reference Video)</span>
+              <button type="button" onclick="clearExtractedStyleBible()" class="text-[10px] text-[var(--muted)] hover:text-[var(--error)] cursor-pointer">Clear ✕</button>
+            </div>
+            <div id="extractedStyleBibleText" class="text-[var(--fg)] leading-snug"></div>
+            <div id="extractedStylePacingText" class="text-[11px] text-[var(--muted)]"></div>
+          </div>
+        </div>
+
         <!-- Preferences Row (Manual Mode Hidden — Auto-Director Always On) -->
         <div class="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-xs">
           <div class="p-2.5 rounded-xl bg-[var(--bg)] border border-[var(--card-border)]">
@@ -933,6 +959,7 @@
             aspect_ratio: aspectRatio,
             resolution,
             pause_after_preprod: pauseAfterPreprod,
+            style_bible: studio.styleBible || null,
             draft_mode: draftMode,
             draft_resolution: "360p",
             enable_color_match: enableColorMatch,
@@ -1383,6 +1410,9 @@
     }
 
     function setMasterVideo(url, durLabel) {
+      if (studio.stitchedVideoUrl !== url) {
+        studio.avuInteractionId = null;
+      }
       studio.stitchedVideoUrl = url;
       const player = document.getElementById("masterVideoPlayer");
       player.src = url;
@@ -2305,6 +2335,68 @@
       sendAgentChat();
     }
 
+    async function handleRefVideoFileUpload(ev) {
+      const file = ev.target?.files?.[0];
+      if (!file) return;
+      const statusEl = document.getElementById("refVideoStyleStatus");
+      if (statusEl) statusEl.textContent = `Loaded ${file.name} (${(file.size / 1048576).toFixed(1)} MB) — extracting...`;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        studio.refVideoB64 = String(reader.result || "");
+        await extractStyleFromReferenceVideo();
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function clearExtractedStyleBible() {
+      studio.styleBible = "";
+      studio.refVideoB64 = null;
+      const box = document.getElementById("extractedStyleBiblePreview");
+      if (box) box.classList.add("hidden");
+      const st = document.getElementById("refVideoStyleStatus");
+      if (st) st.textContent = "Paste YouTube / gs:// URL or upload MP4";
+    }
+
+    async function extractStyleFromReferenceVideo() {
+      const urlVal = (document.getElementById("refVideoUrlInput")?.value || "").trim();
+      const b64Val = studio.refVideoB64 || null;
+      if (!urlVal && !b64Val) {
+        showToast("Paste a YouTube / gs:// URL or upload an MP4 first.", true);
+        return;
+      }
+      const btn = document.getElementById("btnExtractRefVideoStyle");
+      const statusEl = document.getElementById("refVideoStyleStatus");
+      if (btn) { btn.disabled = true; btn.textContent = "Analyzing (AVU)..."; }
+      if (statusEl) statusEl.textContent = "Running GA Agentic Video Processing...";
+      try {
+        const res = await fetch("/api/video/analyze-reference", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ video_url: urlVal || null, video_b64: b64Val }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "AVU analysis failed");
+        studio.styleBible = data.style_bible || "";
+        const box = document.getElementById("extractedStyleBiblePreview");
+        const txt = document.getElementById("extractedStyleBibleText");
+        const pace = document.getElementById("extractedStylePacingText");
+        if (txt) txt.textContent = studio.styleBible;
+        if (pace) pace.textContent = [data.lighting_lens_note, data.pacing_notes].filter(Boolean).join(" · ");
+        if (box) box.classList.remove("hidden");
+        if (statusEl) statusEl.textContent = "Style Bible locked via GA AVU ✓";
+        if (data.suggested_brief_addendum) {
+          const pEl = document.getElementById("promptInput");
+          if (pEl && !pEl.value.trim()) pEl.value = data.suggested_brief_addendum;
+        }
+        showToast("Extracted Style Bible & pacing from reference video!");
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Error: ${err.message}`;
+        showToast(`Reference video analysis failed: ${err.message}`, true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "✨ Extract Style"; }
+      }
+    }
+
     async function sendAgentChat() {
       const input = document.getElementById("agentChatInput");
       const msg = input.value.trim();
@@ -2324,9 +2416,14 @@
           body: JSON.stringify({
             message: msg,
             session_id: studio.chatSessionId,
+            run_id: studio.runId,
+            video_url: studio.stitchedVideoUrl || null,
+            previous_interaction_id: studio.avuInteractionId || null,
+            use_video_avu: Boolean(studio.stitchedVideoUrl || studio.avuInteractionId),
             run_context: {
               run_id: studio.runId,
               original_intent: studio.originalIntent,
+              style_bible: studio.styleBible || null,
               stitched_video: studio.stitchedVideoUrl,
               shots: studio.shots.map(s => ({ shot_index: s.shot_index, mode: s.mode_override, score: s.quality_score, prompt: s.prompt })),
               edl: studio.edl,
@@ -2337,13 +2434,17 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Chat error");
         studio.chatSessionId = data.session_id;
+        if (data.interaction_id) studio.avuInteractionId = data.interaction_id;
+        const avuBadge = data.interaction_id
+          ? `<span class="ml-1.5 px-1.5 py-0 rounded border font-mono text-[9px] ${data.reprocessed_video ? "border-[var(--primary)]/50 text-[var(--primary)]" : "border-[var(--success)]/60 text-[var(--success)]"}">${data.reprocessed_video ? "AVU Indexed" : "⚡ AVU Cached"}</span>`
+          : "";
         const toolsHtml = (data.tool_calls || []).length
           ? `<div class="font-mono text-[11px] text-[var(--muted)] mb-1">${data.tool_calls.map(t => escapeHtml(`${t.agent}:${t.tool}`)).join(" · ")}</div>`
           : "";
         const bubble = document.getElementById(thinkingId);
         if (bubble) {
           bubble.className = "p-2.5 rounded-xl bg-[var(--card)] border border-[var(--card-border)] space-y-1";
-          bubble.innerHTML = `<div class="font-semibold text-[var(--primary)]">Director &amp; Editor</div>${toolsHtml}<div class="whitespace-pre-wrap">${escapeHtml(data.reply || "")}</div>`;
+          bubble.innerHTML = `<div class="font-semibold text-[var(--primary)] flex items-center flex-wrap">Director &amp; Editor${avuBadge}</div>${toolsHtml}<div class="whitespace-pre-wrap">${escapeHtml(data.reply || "")}</div>`;
         }
         feed.scrollTop = feed.scrollHeight;
       } catch (err) {

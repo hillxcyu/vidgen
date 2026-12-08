@@ -189,6 +189,7 @@ class GenerateRequest(BaseModel):
     pause_after_preprod: bool = False
     enable_color_match: bool = True
     film_grain: float = 0.0
+    style_bible: Optional[str] = None
     storyboard: Optional[List[Dict[str, Any]]] = None
     run_id: Optional[str] = None
     session_id: Optional[str] = None
@@ -267,6 +268,15 @@ class AgentChatRequest(BaseModel):
     session_id: Optional[str] = None
     image_b64: Optional[str] = None
     run_context: Optional[Dict[str, Any]] = None
+    video_url: Optional[str] = None
+    previous_interaction_id: Optional[str] = None
+    run_id: Optional[str] = None
+    use_video_avu: bool = True
+
+
+class ReferenceVideoAnalyzeRequest(BaseModel):
+    video_url: Optional[str] = None
+    video_b64: Optional[str] = None
 
 
 class ReferencePreprocessRequest(BaseModel):
@@ -583,6 +593,7 @@ async def start_pipeline_endpoint(req: GenerateRequest):
             "pause_after_preprod": bool(req.pause_after_preprod),
             "enable_color_match": True if req.enable_color_match is None else bool(req.enable_color_match),
             "film_grain": float(req.film_grain or 0.0),
+            "style_bible": req.style_bible,
             "storyboard": req.storyboard or [],
             "target_run_id": req.run_id,
             "status": "running",
@@ -935,6 +946,7 @@ async def run_adk_pipeline_background(adk_session: Session):
             pause_after_preprod=bool(state_dict.get("pause_after_preprod", False)),
             enable_color_match=bool(state_dict.get("enable_color_match", True)),
             film_grain=float(state_dict.get("film_grain", 0.0) or 0.0),
+            style_bible=state_dict.get("style_bible") or None,
             storyboard=parsed_sb,
         )
 
@@ -1483,9 +1495,61 @@ async def regenerate_shot_endpoint(req: ShotRegenerateRequest):
     }
 
 
+@app.post("/api/video/analyze-reference")
+async def analyze_reference_video_endpoint(req: ReferenceVideoAnalyzeRequest):
+    """Analyzes a YouTube URL, gs:// URI, or uploaded MP4 via GA AVU to extract a locked Style Bible & pacing."""
+    from app.tools.avu_session import extract_style_from_reference_video
+
+    video_url = (req.video_url or "").strip()
+    video_bytes: Optional[bytes] = None
+    if req.video_b64:
+        raw_b64 = req.video_b64.split(",", 1)[-1].strip()
+        try:
+            video_bytes = base64.b64decode(raw_b64)
+        except Exception as err:
+            raise HTTPException(status_code=400, detail=f"Invalid base64 video payload: {err}")
+    if not video_url and not video_bytes:
+        raise HTTPException(status_code=400, detail="Provide a reference video_url (YouTube / gs://) or video_b64.")
+
+    try:
+        report = await asyncio.to_thread(
+            extract_style_from_reference_video,
+            video_url_or_path=video_url,
+            video_bytes=video_bytes,
+        )
+        return {"status": "ok", **report}
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"Reference video AVU analysis failed: {err}")
+
+
 @app.post("/api/agent/chat")
 async def agent_chat_endpoint(req: AgentChatRequest):
-    """Direct interactive chat with the ADK `vidgen_orchestrator` and sub-agents."""
+    """Direct interactive chat with the ADK `vidgen_orchestrator` or stateful GA AVU video session."""
+    if req.use_video_avu and (req.video_url or req.previous_interaction_id):
+        import uuid
+        from app.tools.avu_session import chat_about_video_stateful
+
+        try:
+            avu_res = await asyncio.to_thread(
+                chat_about_video_stateful,
+                message=req.message,
+                video_uri_or_path=req.video_url,
+                previous_interaction_id=req.previous_interaction_id,
+                run_context=req.run_context,
+                run_id=req.run_id,
+            )
+            return {
+                "session_id": req.session_id or str(uuid.uuid4()),
+                "reply": avu_res.get("reply", ""),
+                "interaction_id": avu_res.get("interaction_id"),
+                "reprocessed_video": avu_res.get("reprocessed_video", False),
+                "backend": avu_res.get("backend", "interactions_avu_stateful"),
+                "tool_calls": [],
+                "media_urls": [],
+            }
+        except Exception as avu_err:
+            print(f"[AgentChat AVU Fallback]: {avu_err}")
+
     from app.agent import app as adk_app
 
     user_id = "xcyu"

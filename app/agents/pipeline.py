@@ -825,6 +825,7 @@ async def evaluate_clip_quality(
     deterministic_signals: Optional[Dict[str, Any]] = None,
     is_r2v_shot: bool = False,
     is_extend_shot: bool = False,
+    include_static_keyframes: Optional[bool] = None,
     session_service: Optional[InMemorySessionService] = None,
     session_id: Optional[str] = None,
     client: Optional[genai.Client] = None
@@ -879,7 +880,15 @@ async def evaluate_clip_quality(
     if deterministic_signals:
         merged_telemetry.update({k: v for k, v in deterministic_signals.items() if v is not None})
 
-    keyframes = await asyncio.to_thread(extract_labeled_audit_keyframes, video_path)
+    # With GA Agentic Video Processing on Gemini 3.5+/4, Gemini dynamically zooms into high-res
+    # frames on demand; skip redundant static OpenCV keyframes unless explicitly requested or in static mode.
+    use_static_kfs = (
+        include_static_keyframes
+        if include_static_keyframes is not None
+        else (str(config.MEDIA_PROCESSING).lower() != "agentic" or not getattr(config, "AVU_SKIP_STATIC_KEYFRAMES", True))
+    )
+    keyframes = (await asyncio.to_thread(extract_labeled_audit_keyframes, video_path)) if use_static_kfs else []
+    merged_telemetry["static_keyframes_attached"] = len(keyframes)
     telemetry_block = _format_telemetry_block(merged_telemetry, spoken_dialogue)
     rubric_str = "\n".join(f"- {r}" for r in consolidated_rubric)
 

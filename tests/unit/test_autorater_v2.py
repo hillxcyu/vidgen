@@ -108,6 +108,7 @@ async def test_ground_truth_reference_and_boundary_attachment():
             prev_last_frame_b64=prior_frame_b64,
             deterministic_signals={"r2v_f0_mae": 74.5, "seam_mae": 8.2},
             is_r2v_shot=True,
+            include_static_keyframes=True,
             client=mock_client,
         )
 

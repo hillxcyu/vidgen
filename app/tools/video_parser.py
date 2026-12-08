@@ -2,7 +2,7 @@ import base64
 import os
 import subprocess
 import tempfile
-from typing import Optional, List, Any, Dict
+from typing import Optional, List, Any, Dict, Tuple
 import cv2
 
 
@@ -176,17 +176,73 @@ def extract_avu_usage_telemetry(resp: Any) -> Dict[str, Any]:
     }
 
 
+def resolve_avu_video_source(
+    video_path_or_url: str,
+    run_id: Optional[str] = None,
+    gcs_bucket: Optional[str] = None,
+) -> Tuple[str, Optional[bytes]]:
+    """Resolves a video reference for GA Agentic Video Processing, preferring zero-upload `gs://` or YouTube URIs.
+
+    Returns `(resolved_uri_or_path, optional_inline_bytes)`:
+    - `gs://`, `https://storage.googleapis.com/`, `https://storage.cloud.google.com/`, `/api/gcs/<bucket>/<blob>`,
+      and YouTube URLs return `(normalized_uri, None)` so Gemini reads them directly with zero inline upload.
+    - When `run_id` + `gcs_bucket` are provided and a local file path is given, checks if the corresponding
+      `showcase/{run_id}/{basename}` blob exists in GCS and returns `(gs://..., None)` if present.
+    - Otherwise falls back to reading local MP4 bytes.
+    """
+    raw = str(video_path_or_url or "").strip()
+    if not raw:
+        return "", None
+    clean = raw.split("?", 1)[0]
+    low = clean.lower()
+
+    if low.startswith("gs://"):
+        return clean, None
+    if low.startswith("https://storage.googleapis.com/"):
+        return "gs://" + clean.removeprefix("https://storage.googleapis.com/"), None
+    if low.startswith("https://storage.cloud.google.com/"):
+        return "gs://" + clean.removeprefix("https://storage.cloud.google.com/"), None
+    if low.startswith("/api/gcs/"):
+        return "gs://" + clean.removeprefix("/api/gcs/"), None
+    if any(host in low for host in ("youtube.com/", "youtu.be/")):
+        return raw, None
+
+    # Prefer existing GCS showcase blob when run_id + bucket are known (avoids Cloud Run inline upload overhead)
+    bucket_name = gcs_bucket or os.getenv("GCS_SHOWCASE_BUCKET")
+    if run_id and bucket_name:
+        basename = os.path.basename(clean)
+        if basename and basename.endswith(".mp4"):
+            try:
+                from app.tools.gcs_storage import get_storage_client
+                sc = get_storage_client()
+                if sc is not None:
+                    blob_path = f"showcase/{run_id}/{basename}"
+                    if sc.bucket(bucket_name).blob(blob_path).exists():
+                        return f"gs://{bucket_name}/{blob_path}", None
+            except Exception:
+                pass
+
+    if os.path.exists(clean) and os.path.isfile(clean):
+        try:
+            with open(clean, "rb") as fp:
+                return clean, fp.read()
+        except Exception:
+            pass
+    return clean, None
+
+
 def create_agentic_video_part(
     video_path_or_uri: str,
     video_bytes: Optional[bytes] = None,
     media_processing: Any = "agentic"
 ):
     """Builds a Google GenAI Part with explicit media_processing (types.MediaProcessing.AGENTIC or STATIC)
-    for advanced multimodal video understanding (invoking server-side google:load_video on Gemini 3.8 Flash).
+    for GA Agentic Video Processing (Gemini 3.5+ & Gemini 4 Hydrogen).
 
     Supports:
     - GCS file URIs: gs://bucket/path/to/clip.mp4
-    - GCS HTTPS showcase URLs: https://storage.googleapis.com/... or https://storage.cloud.google.com/... (converted to gs://)
+    - GCS HTTPS / proxy URLs: https://storage.googleapis.com/..., /api/gcs/<bucket>/<blob> (converted to gs://)
+    - YouTube URLs: https://www.youtube.com/watch?v=... or https://youtu.be/...
     - Raw byte buffers (inline_data Blob with media_processing)
     - Local file paths (reads bytes into inline_data Blob with media_processing)
     """
@@ -194,14 +250,20 @@ def create_agentic_video_part(
 
     resolved_mp = _resolve_media_processing_enum(media_processing)
 
-    # 1. Normalize GCS HTTPS showcase URLs to native gs:// URI
+    # 1. Normalize GCS HTTPS / proxy URLs and YouTube URLs to native file_data URI
     file_uri = None
-    if video_path_or_uri.startswith("gs://"):
-        file_uri = video_path_or_uri
-    elif video_path_or_uri.startswith("https://storage.googleapis.com/"):
-        file_uri = "gs://" + video_path_or_uri.removeprefix("https://storage.googleapis.com/").split("?", 1)[0]
-    elif video_path_or_uri.startswith("https://storage.cloud.google.com/"):
-        file_uri = "gs://" + video_path_or_uri.removeprefix("https://storage.cloud.google.com/").split("?", 1)[0]
+    clean_uri = str(video_path_or_uri or "").strip()
+    low_uri = clean_uri.lower()
+    if low_uri.startswith("gs://"):
+        file_uri = clean_uri.split("?", 1)[0]
+    elif low_uri.startswith("https://storage.googleapis.com/"):
+        file_uri = "gs://" + clean_uri.removeprefix("https://storage.googleapis.com/").split("?", 1)[0]
+    elif low_uri.startswith("https://storage.cloud.google.com/"):
+        file_uri = "gs://" + clean_uri.removeprefix("https://storage.cloud.google.com/").split("?", 1)[0]
+    elif low_uri.startswith("/api/gcs/"):
+        file_uri = "gs://" + clean_uri.removeprefix("/api/gcs/").split("?", 1)[0]
+    elif any(host in low_uri for host in ("youtube.com/", "youtu.be/")):
+        file_uri = clean_uri
 
     if file_uri:
         return types.Part(
